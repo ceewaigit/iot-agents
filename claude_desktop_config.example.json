@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "iot-sensors": {
+      "command": "python",
+      "args": ["-m", "iot_agent.mcp_server"],
+      "cwd": "/path/to/iot-agent"
+    }
+  }
+}
