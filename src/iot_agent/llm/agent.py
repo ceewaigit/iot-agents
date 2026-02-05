@@ -2,6 +2,8 @@
 
 import json
 import random
+import re
+import asyncio
 from datetime import datetime
 from pathlib import Path
 
@@ -65,14 +67,105 @@ def _strip_image_data_for_memory(result: Any) -> Any:
     return stripped
 
 
+def _strip_json_from_response(content: str) -> str:
+    """Strip raw JSON blocks from LLM response text.
+
+    Sometimes the LLM includes raw tool call arguments (JSON objects/arrays)
+    in its text response. This function removes them to keep responses clean.
+
+    Removes:
+    - JSON objects that look like tool arguments (e.g., {"components": [...]})
+    - Large JSON arrays with numeric values (e.g., [{"value": 26.53}, ...])
+
+    Preserves:
+    - Normal text with inline JSON-like syntax if it's short
+    - Code blocks (```json ... ```) - those are intentional
+
+    Args:
+        content: The raw LLM response text.
+
+    Returns:
+        Cleaned response text with raw JSON blocks removed.
+    """
+    if not content:
+        return content
+
+    result = content
+
+    # First, remove large arrays that look like data dumps
+    # Pattern: [ followed by objects with "value" keys
+    array_pattern = r'\[\s*\{[^[\]]*"value"[^[\]]*\}(?:,\s*\{[^[\]]*"value"[^[\]]*\})*\s*\]'
+
+    matches = list(re.finditer(array_pattern, result, re.DOTALL))
+    for match in reversed(matches):
+        array_text = match.group(0)
+        if len(array_text) > 100:  # Only remove large arrays
+            result = result[:match.start()] + result[match.end():]
+
+    # Now find and remove JSON objects that look like tool arguments
+    # We need to find balanced braces to properly match nested objects
+    def find_json_blocks(text: str) -> list[tuple[int, int, str]]:
+        """Find JSON object blocks with balanced braces."""
+        blocks = []
+        i = 0
+        while i < len(text):
+            if text[i] == '{':
+                # Found potential JSON object start
+                depth = 1
+                start = i
+                i += 1
+                while i < len(text) and depth > 0:
+                    if text[i] == '{':
+                        depth += 1
+                    elif text[i] == '}':
+                        depth -= 1
+                    i += 1
+                if depth == 0:
+                    # Found complete block
+                    block_text = text[start:i]
+                    blocks.append((start, i, block_text))
+            else:
+                i += 1
+        return blocks
+
+    blocks = find_json_blocks(result)
+
+    # Process blocks in reverse order to preserve positions
+    for start, end, block_text in reversed(blocks):
+        # Only remove if it's large enough to be tool arguments (> 50 chars)
+        if len(block_text) > 50:
+            try:
+                parsed = json.loads(block_text)
+                # Check if it looks like tool arguments
+                if isinstance(parsed, dict) and any(
+                    key in parsed for key in ['components', 'values', 'type', 'data', 'layout']
+                ):
+                    # Remove the JSON block
+                    result = result[:start] + result[end:]
+            except json.JSONDecodeError:
+                # Not valid JSON, leave it alone
+                pass
+
+    # Clean up any resulting double/triple newlines or trailing whitespace
+    result = re.sub(r'\n{3,}', '\n\n', result)
+    result = result.strip()
+
+    return result
+
+
 @dataclass
 class ToolExecutionGuard:
-    """Prevent runaway failures and orphaned tool calls.
+    """Prevent runaway execution failures and orphaned tool calls.
 
     Based on OpenClaw patterns:
     - Track consecutive errors and abort after threshold
     - Ensure every tool_call has a matching tool_result
     - Inject synthetic results for orphaned calls
+
+    This guard tracks *execution* failures (exceptions/timeouts), not semantic
+    "error" payloads returned by tools. Many tools legitimately return dicts
+    containing an "error" key (e.g. "no hardware connected") as part of normal
+    control flow, and those should still be surfaced back to the LLM.
     """
 
     max_consecutive_errors: int = 3
@@ -92,8 +185,8 @@ class ToolExecutionGuard:
             self._consecutive_errors = 0
         else:
             self._consecutive_errors += 1
-            if error_msg:
-                self._error_messages.append(error_msg)
+            normalized = (error_msg or "").strip() or "Unknown tool execution error"
+            self._error_messages.append(normalized)
 
     def should_abort(self) -> bool:
         """Check if we should abort due to repeated failures."""
@@ -297,7 +390,9 @@ class ConversationMemory:
             system_prompt: Optional system prompt to always include first.
             char_limit: Maximum characters for conversation (default 200,000 = ~50k tokens).
         """
-        self.max_size = max_size  # Kept for compatibility but not used
+        # Max number of non-system messages to keep. This is primarily for tests
+        # and as a coarse safety cap; char_limit is the primary limiter.
+        self.max_size = max_size
         self.system_prompt = system_prompt
         self.char_limit = char_limit or self.DEFAULT_CHAR_LIMIT
         self._messages: list[dict[str, Any]] = []
@@ -322,14 +417,52 @@ class ConversationMemory:
         self._messages.extend(messages)
         self._trim()
 
-    def _trim(self) -> None:
-        """Trim messages by character count, removing oldest first.
+    def _ensure_safe_start(self) -> None:
+        """Ensure the memory doesn't start with orphaned tool messages.
 
-        Fast implementation: uses json.dumps length, no regex, no API calls.
-        Never removes system prompt (handled separately in get_messages).
+        Tool messages must follow an assistant message with tool_calls.
+        If trimming would leave a leading tool message, drop tool messages
+        until we hit a safe starting point.
         """
+        while self._messages and self._messages[0].get("role") == "tool":
+            self._messages.pop(0)
+
+        # If we start with assistant tool_calls but have no subsequent tool
+        # messages (i.e., the tool results were trimmed), drop the orphaned
+        # assistant tool_calls message to keep the transcript consistent.
+        while self._messages:
+            first = self._messages[0]
+            if first.get("role") != "assistant" or not first.get("tool_calls"):
+                break
+            has_any_tool_after = any(m.get("role") == "tool" for m in self._messages[1:])
+            if has_any_tool_after:
+                break
+            self._messages.pop(0)
+
+    def _trim(self) -> None:
+        """Trim messages by max_size and character count, removing oldest first."""
         if not self._messages:
             return
+
+        # Coarse trim by message count (non-system messages only)
+        if isinstance(self.max_size, int) and self.max_size >= 0:
+            if self.max_size == 0:
+                self._messages.clear()
+                return
+            if len(self._messages) > self.max_size:
+                start = max(0, len(self._messages) - self.max_size)
+
+                # If we'd start at a tool message, try to pull in the preceding
+                # assistant tool_calls message so tool results aren't orphaned.
+                if self._messages[start].get("role") == "tool":
+                    for j in range(start - 1, -1, -1):
+                        candidate = self._messages[j]
+                        if candidate.get("role") == "assistant" and candidate.get("tool_calls"):
+                            start = j
+                            break
+
+                self._messages = self._messages[start:]
+                self._ensure_safe_start()
 
         # Calculate total character count
         total_chars = sum(len(json.dumps(msg)) for msg in self._messages)
@@ -338,6 +471,8 @@ class ConversationMemory:
         while total_chars > self.char_limit and len(self._messages) > 1:
             removed = self._messages.pop(0)
             total_chars -= len(json.dumps(removed))
+
+        self._ensure_safe_start()
 
     def get_messages(self) -> list[dict[str, Any]]:
         """
@@ -439,9 +574,14 @@ class SensorAgent:
             await f.write(json.dumps(entry) + "\n")
 
     @property
-    def max_iterations(self) -> int:
+    def max_iterations(self) -> int | None:
         """Maximum iterations for the agentic loop."""
         return self.config.max_iterations
+
+    @property
+    def max_wall_time_seconds(self) -> float:
+        """Maximum wall-clock time budget for a single run()."""
+        return getattr(self.config, "max_wall_time_seconds", 120.0)
 
     async def _initialize_capabilities(self):
         """Initialize capability system from registries.
@@ -587,11 +727,32 @@ class SensorAgent:
         tool_calls_made: list[dict[str, Any]] = []
         collected_images: list[ImageData] = []
         iterations = 0
+        loop_start = asyncio.get_running_loop().time()
+        max_iterations = self.max_iterations
 
         try:
-            while iterations < self.max_iterations:
+            while True:
+                if self.max_wall_time_seconds and (asyncio.get_running_loop().time() - loop_start) > self.max_wall_time_seconds:
+                    logger.warning(
+                        "Agent exceeded wall time budget",
+                        seconds=self.max_wall_time_seconds,
+                        iterations=iterations,
+                    )
+                    break
+
+                if max_iterations is not None and iterations >= max_iterations:
+                    logger.warning(
+                        "Agent reached max iterations",
+                        max_iterations=max_iterations,
+                    )
+                    break
+
                 iterations += 1
-                logger.debug(f"Agent iteration {iterations}/{self.max_iterations}")
+                logger.debug(
+                    "Agent iteration",
+                    iteration=iterations,
+                    max_iterations=max_iterations,
+                )
 
                 # Get current messages and tool schemas
                 messages = self.memory.get_messages()
@@ -618,8 +779,10 @@ class SensorAgent:
                         outcome="success",
                         reason="Completed successfully"
                     )
+                    # Strip any raw JSON blocks from response text
+                    clean_content = _strip_json_from_response(response.content or "")
                     agent_response = AgentResponse(
-                        content=response.content or "",
+                        content=clean_content,
                         tool_calls_made=tool_calls_made,
                         iterations=iterations,
                         images=collected_images,
@@ -692,8 +855,13 @@ class SensorAgent:
                         logger.warning(f"Failed to log transcript: {e}")
                     return agent_response
 
-            # Max iterations reached
-            logger.warning(f"Agent reached max iterations ({self.max_iterations})")
+            # We exited the loop due to max_iterations or wall-time budget.
+            logger.warning(
+                "Agent loop stopped before completion",
+                iterations=iterations,
+                max_iterations=max_iterations,
+                max_wall_time_seconds=self.max_wall_time_seconds,
+            )
 
             # Get final response without tools
             messages = self.memory.get_messages()
@@ -708,14 +876,23 @@ class SensorAgent:
             )
 
             # Record partial completion reflection
+            stop_reason = (
+                f"Reached max iterations ({max_iterations})"
+                if max_iterations is not None and iterations >= max_iterations
+                else f"Exceeded wall time budget ({self.max_wall_time_seconds}s)"
+            )
             await self.reflection_memory.record(
                 task=user_message,
                 outcome="partial",
-                reason=f"Reached max iterations ({self.max_iterations})"
+                reason=stop_reason,
             )
 
+            # Strip any raw JSON blocks from response text
+            clean_content = _strip_json_from_response(
+                final_response.content or "I wasn't able to complete that within the time/budget limits."
+            )
             agent_response = AgentResponse(
-                content=final_response.content or "I was unable to complete the request within the iteration limit.",
+                content=clean_content,
                 tool_calls_made=tool_calls_made,
                 iterations=iterations,
                 images=collected_images,
@@ -793,16 +970,24 @@ class SensorAgent:
                 result = await self.tool_registry.execute(
                     tool_name, tool_call.arguments
                 )
-                # Determine success based on result content
-                success = "error" not in result if isinstance(result, dict) else True
-                self.execution_guard.on_tool_result(call_id, success)
-                logger.info(
-                    "✅ Tool executed successfully",
-                    tool=tool_name,
-                )
+                # Tool executed without exception - always count as success for
+                # consecutive failure tracking. Soft errors (result with "error" key)
+                # are NOT execution failures - they're valid responses the LLM can handle.
+                self.execution_guard.on_tool_result(call_id, success=True)
+                if isinstance(result, dict) and result.get("error"):
+                    logger.warning(
+                        "⚠️ Tool returned error payload",
+                        tool=tool_name,
+                        error=result.get("error"),
+                    )
+                else:
+                    logger.info(
+                        "✅ Tool executed successfully",
+                        tool=tool_name,
+                    )
                 results.append(result)
             except Exception as e:
-                error_msg = str(e)
+                error_msg = (str(e) or repr(e)).strip()
                 self.execution_guard.on_tool_result(call_id, False, error_msg)
                 logger.error(
                     "❌ Tool execution error",
@@ -857,9 +1042,15 @@ class SensorAgent:
         self.memory.add({"role": "user", "content": user_message})
 
         iterations = 0
+        loop_start = asyncio.get_running_loop().time()
+        max_iterations = self.max_iterations
 
         try:
-            while iterations < self.max_iterations:
+            while True:
+                if self.max_wall_time_seconds and (asyncio.get_running_loop().time() - loop_start) > self.max_wall_time_seconds:
+                    break
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
                 iterations += 1
 
                 messages = self.memory.get_messages()
@@ -876,7 +1067,8 @@ class SensorAgent:
 
                 if not response.has_tool_calls:
                     # Final response - could implement streaming here
-                    yield response.content or ""
+                    # Strip any raw JSON blocks from response text
+                    yield _strip_json_from_response(response.content or "")
                     return
 
                 # Execute tool calls (non-streaming)
@@ -904,7 +1096,7 @@ class SensorAgent:
                     yield "I encountered repeated tool failures and had to stop. Please try again."
                     return
 
-            # Max iterations - yield final response
+            # Budget exhausted - yield final response
             messages = self.memory.get_messages()
 
             # NOTE: ContextGuard disabled - letting Cerebras handle context natively
@@ -915,7 +1107,8 @@ class SensorAgent:
             self.memory.add(
                 self.llm_client.format_assistant_message(final_response)
             )
-            yield final_response.content or ""
+            # Strip any raw JSON blocks from response text
+            yield _strip_json_from_response(final_response.content or "")
 
         except Exception as e:
             logger.error(f"Agent streaming error: {e}")

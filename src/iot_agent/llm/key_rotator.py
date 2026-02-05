@@ -190,6 +190,17 @@ class KeyRotator:
         with self._lock:
             return self._key_state.get(key)
 
+    def reset(self) -> None:
+        """Reset all keys to available state.
+
+        Clears exhausted status and resets failure counters for all keys.
+        Use when transitioning to a new model to give all keys a fresh start.
+        """
+        with self._lock:
+            self._exhausted.clear()
+            for key in self._keys:
+                self._key_state[key] = KeyState()
+
     @property
     def available_count(self) -> int:
         """Number of non-exhausted keys currently available."""

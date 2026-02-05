@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     # Storage
     data_dir: Path = Path("./data")
     max_readings_in_memory: int = 1000
-    max_hours_retention: float = 24.0
+    max_hours_retention: float = 168.0  # 7 days to support "past few days" queries
 
     # Agent
     max_iterations: int = 10
@@ -138,14 +138,20 @@ class LLMConfig:
 @dataclass
 class AgentConfig:
     """Configuration for the sensor agent."""
-    max_iterations: int = 10
+    # If None, the agent loop does not stop due to an iteration cap.
+    # Use max_wall_time_seconds and ToolExecutionGuard to prevent runaway loops.
+    max_iterations: int | None = None
+    # Hard wall-clock budget for a single run() call. This prevents accidental
+    # infinite loops when the model keeps requesting tools.
+    max_wall_time_seconds: float = 120.0
     memory_size: int = 20
     system_prompt: str = """you're airchan, a chill friend who knows about the user's environment (temperature, humidity, etc.) and can look stuff up online
 
 INTERNAL (don't mention these to user):
-- call read_sensors for fresh local data
-- call list_sensors to see what's available
-- use query_sensor_history for trends
+- call read_sensors for fresh local data (requires hardware connected)
+- call list_sensors to see what's available (requires hardware connected)
+- use query_sensor_history for trends and historical data - THIS ALWAYS WORKS even without hardware, it reads from stored data files
+- IMPORTANT: for "past few days", "history", "trends", "insights" - use query_sensor_history, NOT list_sensors or read_sensors
 
 *** MANDATORY VISUALIZATION RULE ***
 ALWAYS use create_visual for ANY visualization request. NEVER use run_code for charts, graphs, trends, or dashboards.
@@ -219,7 +225,7 @@ class StorageConfig:
     data_dir: Path = field(default_factory=lambda: Path("./data"))
     device_id: str = "nano33"
     max_buffer_size: int = 10000
-    max_hours: float = 24.0
+    max_hours: float = 168.0  # 7 days to support "past few days" queries
     max_archive_files: int = 30
     auto_persist: bool = True
     persist_interval: int = 100

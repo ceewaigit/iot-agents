@@ -322,3 +322,206 @@ class TestFallbackProviderProperty:
 
         await client.complete([{"role": "user", "content": "2"}])
         assert client.provider == "mock-fallback"
+
+
+class TestGeminiMessageSanitization:
+    """Tests for Gemini message sanitization logic."""
+
+    def test_empty_messages(self):
+        """Test sanitization of empty message list."""
+        from iot_agent.llm.client import LLMClient
+
+        result = LLMClient._sanitize_messages_for_gemini([])
+        assert result == []
+
+    def test_simple_conversation(self):
+        """Test sanitization of a simple user-assistant conversation."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi there!"},
+            {"role": "user", "content": "How are you?"},
+            {"role": "assistant", "content": "I'm good!"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 5
+        assert result == messages
+
+    def test_consecutive_assistant_messages_merged(self):
+        """Test that consecutive assistant messages are merged."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "First response"},
+            {"role": "assistant", "content": "Second response"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 2
+        assert result[0]["role"] == "user"
+        assert result[1]["role"] == "assistant"
+        assert "First response" in result[1]["content"]
+        assert "Second response" in result[1]["content"]
+
+    def test_tool_call_after_user(self):
+        """Test that tool_calls after user message are preserved."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "What's the temperature?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "function": {"name": "get_temp"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "22.5"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 3
+        assert result[1].get("tool_calls") is not None
+        assert result[2]["role"] == "tool"
+
+    def test_tool_call_after_tool_response(self):
+        """Test that tool_calls after tool response are preserved."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "Get me all sensor data"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "function": {"name": "get_temp"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "22.5"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_2", "function": {"name": "get_humidity"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "65%"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 5
+        # All messages should be preserved as-is since this is valid ordering
+
+    def test_consecutive_assistants_with_tool_calls(self):
+        """Test consecutive assistant messages where second has tool_calls."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Let me check that for you."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "function": {"name": "search"}}],
+            },
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        # Should merge the two assistant messages
+        assert len(result) == 2
+        assert result[1]["role"] == "assistant"
+        assert result[1].get("tool_calls") is not None
+        assert "Let me check" in (result[1].get("content") or "")
+
+    def test_orphaned_tool_result_skipped(self):
+        """Test that orphaned tool results are skipped."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi!"},
+            # Orphaned tool result - no preceding tool_calls
+            {"role": "tool", "tool_call_id": "call_1", "content": "result"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 2
+        assert result[0]["role"] == "user"
+        assert result[1]["role"] == "assistant"
+
+    def test_parallel_tool_calls(self):
+        """Test that parallel tool calls and results are preserved."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "user", "content": "Get temp and humidity"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "function": {"name": "get_temp"}},
+                    {"id": "call_2", "function": {"name": "get_humidity"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "22.5"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "65%"},
+            {"role": "assistant", "content": "Temperature is 22.5C, humidity is 65%."},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 5
+        # All should be preserved
+        assert result[2]["role"] == "tool"
+        assert result[3]["role"] == "tool"
+
+    def test_system_message_preserved(self):
+        """Test that system messages are always preserved."""
+        from iot_agent.llm.client import LLMClient
+
+        messages = [
+            {"role": "system", "content": "You are an IoT assistant."},
+            {"role": "user", "content": "Hello"},
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+        assert len(result) == 2
+        assert result[0]["role"] == "system"
+
+    def test_complex_mid_conversation_fallback_scenario(self):
+        """Test a complex scenario like what happens in mid-conversation fallback."""
+        from iot_agent.llm.client import LLMClient
+
+        # This simulates a conversation where Cerebras made some tool calls,
+        # then we fall back to Gemini mid-stream
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "What's the weather?"},
+            {
+                "role": "assistant",
+                "content": "Let me check the weather for you.",
+                "tool_calls": [{"id": "call_1", "function": {"name": "get_weather"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 22}'},
+            # Now imagine Cerebras crashed and we're falling back
+            # The agent loop might add another assistant message
+            {"role": "assistant", "content": "Based on the weather data..."},
+            # And potentially another tool call attempt
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_2", "function": {"name": "get_forecast"}}],
+            },
+        ]
+        result = LLMClient._sanitize_messages_for_gemini(messages)
+
+        # The two consecutive assistant messages at the end should be merged
+        roles = [m["role"] for m in result]
+        # Check no consecutive assistants (except system which is separate)
+        non_system = [r for r in roles if r != "system"]
+        for i in range(len(non_system) - 1):
+            if non_system[i] == "assistant" and non_system[i + 1] == "assistant":
+                # This should not happen after sanitization
+                pytest.fail("Found consecutive assistant messages after sanitization")
+
+        # Verify tool_calls are in valid positions
+        for i, msg in enumerate(result):
+            if msg.get("tool_calls"):
+                # Find previous non-system message
+                prev_role = None
+                for j in range(i - 1, -1, -1):
+                    if result[j]["role"] != "system":
+                        prev_role = result[j]["role"]
+                        break
+                assert prev_role in ("user", "tool"), (
+                    f"tool_calls at index {i} follows {prev_role}, should be user or tool"
+                )

@@ -172,6 +172,36 @@ class SensorTrend:
     first_value: Union[float, Dict[str, float], None] = None
     last_value: Union[float, Dict[str, float], None] = None
 
+    @property
+    def change_percent(self) -> Optional[float]:
+        """Calculate percentage change from first_value to last_value."""
+        if self.first_value is None or self.last_value is None:
+            return None
+        # Handle dict values (multi-axis sensors) - use average change
+        if isinstance(self.first_value, dict) and isinstance(self.last_value, dict):
+            changes = []
+            for key in self.first_value:
+                if key in self.last_value and self.first_value[key] != 0:
+                    change = ((self.last_value[key] - self.first_value[key]) / abs(self.first_value[key])) * 100
+                    changes.append(change)
+            return sum(changes) / len(changes) if changes else None
+        # Handle scalar values
+        if isinstance(self.first_value, (int, float)) and isinstance(self.last_value, (int, float)):
+            if self.first_value == 0:
+                return None
+            return ((self.last_value - self.first_value) / abs(self.first_value)) * 100
+        return None
+
+    @property
+    def stability(self) -> str:
+        """Derive stability from confidence score."""
+        if self.confidence >= 0.8:
+            return "stable"
+        elif self.confidence >= 0.5:
+            return "moderate"
+        else:
+            return "unstable"
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "sensor_type": self.sensor_type,
@@ -182,4 +212,6 @@ class SensorTrend:
             "period_hours": self.period_hours,
             "first_value": self.first_value,
             "last_value": self.last_value,
+            "change_percent": round(self.change_percent, 2) if self.change_percent is not None else None,
+            "stability": self.stability,
         }

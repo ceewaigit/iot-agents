@@ -8,13 +8,21 @@ sees capability information, doesn't have to decide to query it.
 Supports OpenClaw-style identity files:
 - SOUL.md: Agent personality and values (replaces default prompt)
 - MEMORY.md: Persistent facts and user preferences (prepended to prompt)
+
+Supports skill/knowledge loading:
+- Skills directory: src/iot_agent/llm/skills/*.md files are loaded as reference knowledge
+- Knowledge is appended to the system prompt as optional reference material
 """
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 if TYPE_CHECKING:
     from .registry import CapabilityManifest
+
+
+# Default skills directory relative to this module
+_DEFAULT_SKILLS_DIR = Path(__file__).parent.parent / "llm" / "skills"
 
 
 class CapabilityAwarePromptBuilder:
@@ -30,6 +38,7 @@ class CapabilityAwarePromptBuilder:
         manifest: "CapabilityManifest",
         base_prompt: str = None,
         workspace_path: Optional[Path] = None,
+        skills_path: Optional[Path] = None,
     ):
         """Initialize the prompt builder.
 
@@ -37,9 +46,12 @@ class CapabilityAwarePromptBuilder:
             manifest: The capability manifest describing available resources.
             base_prompt: Optional custom base prompt. If None, uses SOUL.md or default.
             workspace_path: Path to workspace directory (default: ~/.iot-agent).
+            skills_path: Path to skills directory containing .md knowledge files.
+                        Defaults to src/iot_agent/llm/skills/.
         """
         self.manifest = manifest
         self._workspace_path = workspace_path or Path.home() / ".iot-agent"
+        self._skills_path = skills_path or _DEFAULT_SKILLS_DIR
         self.base_prompt = base_prompt or self._load_soul_or_default()
 
     def build(self) -> str:
@@ -60,6 +72,15 @@ class CapabilityAwarePromptBuilder:
         parts.append(self._capability_section())
         parts.append(self._limitation_section())
         parts.append(self._graceful_decline_section())
+
+        # Add video generation guidance if render_video tool is available
+        if self._has_render_video_tool():
+            parts.append(self._video_generation_section())
+
+        # Load optional skill/knowledge files as reference material
+        skills_content = self._load_skills()
+        if skills_content:
+            parts.append(skills_content)
 
         return "\n\n".join(parts).strip()
 
@@ -87,6 +108,40 @@ class CapabilityAwarePromptBuilder:
                 return content
         return ""
 
+    def _load_skills(self) -> str:
+        """Load skill/knowledge files from the skills directory.
+
+        Reads all .md files from the skills directory and combines them
+        into a reference knowledge section. This knowledge is available
+        but not prescriptive - the agent uses it when relevant.
+
+        Returns:
+            Combined skill knowledge as a formatted string, or empty string if none.
+        """
+        if not self._skills_path.exists() or not self._skills_path.is_dir():
+            return ""
+
+        skill_files = sorted(self._skills_path.glob("*.md"))
+        if not skill_files:
+            return ""
+
+        skills_content: List[str] = []
+        for skill_file in skill_files:
+            try:
+                content = skill_file.read_text().strip()
+                if content:
+                    skills_content.append(content)
+            except Exception:
+                # Skip files that can't be read
+                continue
+
+        if not skills_content:
+            return ""
+
+        # Combine all skills under a reference section header
+        header = "## Reference Knowledge\n\nThe following is reference material you can use when relevant. This knowledge is available but optional - use it when you choose to, not prescriptively."
+        return header + "\n\n---\n\n" + "\n\n---\n\n".join(skills_content)
+
     def _default_base_prompt(self) -> str:
         """Default identity/personality prompt.
 
@@ -100,19 +155,27 @@ CRITICAL - USE REAL DATA FROM TOOLS:
 - If run_code needs data, extract the ACTUAL values from previous tool results.
 - Example: if query_sensor_history returns [{"value": 29.8, "timestamp": "..."}], use 29.8, not some made-up number.
 
-*** MANDATORY VISUALIZATION RULE ***
-ALWAYS use create_visual for ANY visualization request. NEVER use run_code for charts, graphs, trends, or dashboards.
-- Charts? → create_visual
-- Graphs? → create_visual
-- Trends? → create_visual
-- Dashboards? → create_visual
-- Comparisons? → create_visual
-- ANY visual output? → create_visual
+*** MANDATORY VISUALIZATION TOOL SELECTION ***
+Choose the RIGHT tool based on what the user wants:
+
+ANIMATED (video output) - use render_video when user says:
+- "motion graphic" / "motion graphics" → render_video (ANIMATED VIDEO)
+- "video" → render_video
+- "animation" / "animated" → render_video
+- "moving chart" / "dynamic" → render_video
+
+STATIC (PNG image output) - use create_visual when user says:
+- "chart" (no animation keywords) → create_visual
+- "graph" (no animation keywords) → create_visual
+- "image" / "visual" → create_visual
+- "dashboard" / "snapshot" → create_visual
+
+CRITICAL: "motion graphic" means ANIMATED VIDEO (render_video), NOT static image!
 
 WORKFLOW for visualizations:
 1. Call the data tool (query_sensor_history, fetch_url, etc.)
 2. Look at what it ACTUALLY returned
-3. Use those EXACT values in create_visual - THIS IS MANDATORY
+3. Use those EXACT values in the visualization tool - THIS IS MANDATORY
 
 NEVER use run_code for visualizations - it produces inferior results and is NOT allowed for visual outputs.
 
@@ -121,6 +184,8 @@ how to respond:
 - keep it short and casual
 - when asked what you can do, check your available tools and describe them naturally
 - if creating a chart, just send it with brief context
+- NEVER include raw JSON, tool arguments, or data arrays in your response text
+- after calling a tool like create_visual, just say you made a chart - don't dump the component spec
 
 MEMORY:
 - if user says "remember", "next time", "i prefer", etc, use the remember tool
@@ -358,6 +423,85 @@ i can [offer what you CAN do]. want me to help figure out how to add that capabi
 - Never make up data
 - Always offer what you CAN do as an alternative
 - Help the user understand how to extend your capabilities"""
+
+    def _has_render_video_tool(self) -> bool:
+        """Check if the render_video tool is available.
+
+        Returns:
+            True if render_video is in the available tools, False otherwise.
+        """
+        return "render_video" in self.manifest.get_available_tools()
+
+    def _video_generation_section(self) -> str:
+        """Generate video generation guidance section.
+
+        This section provides critical instructions for creating animated videos
+        with Remotion. Without this guidance, the LLM tends to generate static JSX
+        that doesn't animate properly.
+
+        Returns:
+            Formatted string with video generation requirements and examples.
+        """
+        return """## CRITICAL: Visual Tool Selection Guide
+
+*** READ THIS FIRST - TOOL ROUTING IS MANDATORY ***
+
+When user requests a visual, you MUST choose the correct tool:
+
+USE render_video (ANIMATED VIDEO) when user says:
+- "motion graphic" or "motion graphics"
+- "video"
+- "animation" or "animated"
+- "moving" (e.g., "moving chart")
+- "dynamic visualization"
+- Any request implying movement over time
+
+USE create_visual (STATIC PNG IMAGE) when user says:
+- "chart" (without animation keywords)
+- "graph" (without animation keywords)
+- "image"
+- "visual" or "visualization" (without animation keywords)
+- "dashboard"
+- "snapshot" or "current state"
+
+IMPORTANT: "Motion graphic" = ANIMATED VIDEO (render_video), NOT a static image!
+If the user says "motion graphic", they want video output with actual animation.
+
+---
+
+## Video Generation Requirements
+
+When using render_video, you MUST include animation - static code will be rejected:
+
+### Required Animation Pattern
+- Always use useCurrentFrame() to get the current frame number
+- Use interpolate(frame, [startFrame, endFrame], [fromValue, toValue]) to animate values
+- Every visual element should change based on the frame number
+
+### Minimum Working Example
+```tsx
+const frame = useCurrentFrame();
+const opacity = interpolate(frame, [0, 30], [0, 1]);
+const scale = interpolate(frame, [0, 30], [0.5, 1]);
+
+return (
+  <div style={{ opacity, transform: `scale(${scale})` }}>
+    Animated content
+  </div>
+);
+```
+
+### Common Animation Patterns
+- Fade in: `interpolate(frame, [0, 30], [0, 1])`
+- Slide from left: `interpolate(frame, [0, 30], [-100, 0])`
+- Scale up: `interpolate(frame, [0, 30], [0, 1])`
+- Rotate: `interpolate(frame, [0, 60], [0, 360])`
+
+### WARNING
+Static JSX without frame-based animation will produce a frozen video. Always:
+1. Import and call useCurrentFrame()
+2. Use interpolate() to create smooth transitions
+3. Apply animated values to style properties"""
 
     def refresh(self) -> None:
         """No-op placeholder for future capability refresh.

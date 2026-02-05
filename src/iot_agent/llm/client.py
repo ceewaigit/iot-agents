@@ -1,12 +1,15 @@
 """LiteLLM wrapper for IoT Agent."""
 
+import asyncio
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import litellm
+import json_repair
 
 from iot_agent.config import LLMConfig, get_config
 from iot_agent.llm.key_rotator import KeyRotator
@@ -41,6 +44,172 @@ class LLMResponse:
 
 class LLMClient:
     """LiteLLM wrapper supporting multiple providers."""
+
+    @staticmethod
+    def _sanitize_messages_for_gemini(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Sanitize message history for Gemini's strict ordering requirements.
+
+        Gemini requires:
+        1. A function_call (assistant with tool_calls) must come immediately after
+           a user message or a function response (tool message)
+        2. No consecutive assistant messages
+        3. Tool results must follow their corresponding tool calls
+
+        This method restructures the conversation history to comply with these rules
+        by condensing or removing problematic message sequences.
+
+        Args:
+            messages: Original message list in OpenAI format.
+
+        Returns:
+            Sanitized message list compatible with Gemini.
+        """
+        if not messages:
+            return messages
+
+        sanitized: list[dict[str, Any]] = []
+
+        for i, msg in enumerate(messages):
+            role = msg.get("role")
+
+            # Always include system messages
+            if role == "system":
+                sanitized.append(msg)
+                continue
+
+            # Always include user messages
+            if role == "user":
+                # If previous message was an assistant without tool_calls,
+                # and the one before that was also assistant, we're fine.
+                # User messages are always valid.
+                sanitized.append(msg)
+                continue
+
+            # Handle assistant messages
+            if role == "assistant":
+                has_tool_calls = bool(msg.get("tool_calls"))
+
+                # Find the last non-system message in sanitized
+                last_non_system = None
+                last_non_system_idx = None
+                for j in range(len(sanitized) - 1, -1, -1):
+                    if sanitized[j].get("role") != "system":
+                        last_non_system = sanitized[j]
+                        last_non_system_idx = j
+                        break
+
+                if has_tool_calls:
+                    # Assistant with tool_calls must come after user or tool message
+                    if last_non_system is None:
+                        # No previous message - skip this (shouldn't happen normally)
+                        logger.warning(
+                            "Gemini sanitizer: Skipping orphaned assistant tool_calls at start"
+                        )
+                        continue
+
+                    last_role = last_non_system.get("role")
+
+                    if last_role in ("user", "tool"):
+                        # Valid position - include it
+                        sanitized.append(msg)
+                    elif last_role == "assistant":
+                        # Consecutive assistant messages - merge or condense
+                        # If the previous assistant has content, combine them
+                        prev_content = last_non_system.get("content") or ""
+                        curr_content = msg.get("content") or ""
+
+                        # Replace the previous assistant with one that has tool_calls
+                        # Gemini cares more about tool_calls placement than content continuity
+                        combined_content = prev_content
+                        if curr_content and prev_content:
+                            combined_content = f"{prev_content}\n{curr_content}"
+                        elif curr_content:
+                            combined_content = curr_content
+
+                        merged_msg = {
+                            "role": "assistant",
+                            "content": combined_content or None,
+                            "tool_calls": msg.get("tool_calls"),
+                        }
+                        sanitized[last_non_system_idx] = merged_msg
+                        logger.debug(
+                            "Gemini sanitizer: Merged consecutive assistant messages"
+                        )
+                    else:
+                        # Unexpected role - include anyway
+                        sanitized.append(msg)
+                else:
+                    # Assistant without tool_calls
+                    if last_non_system and last_non_system.get("role") == "assistant":
+                        # Consecutive assistant messages without tool_calls
+                        # Merge content into the previous one
+                        prev_content = last_non_system.get("content") or ""
+                        curr_content = msg.get("content") or ""
+
+                        if curr_content:
+                            combined = f"{prev_content}\n{curr_content}" if prev_content else curr_content
+                            sanitized[last_non_system_idx] = {
+                                "role": "assistant",
+                                "content": combined,
+                                "tool_calls": last_non_system.get("tool_calls"),
+                            }
+                            logger.debug(
+                                "Gemini sanitizer: Merged assistant content into previous"
+                            )
+                        # If no current content, just keep the previous one as-is
+                    else:
+                        sanitized.append(msg)
+                continue
+
+            # Handle tool messages
+            if role == "tool":
+                # Tool messages must follow an assistant with tool_calls
+                # Find if there's a pending tool_call we're responding to
+                last_non_system = None
+                for j in range(len(sanitized) - 1, -1, -1):
+                    if sanitized[j].get("role") != "system":
+                        last_non_system = sanitized[j]
+                        break
+
+                if last_non_system is None:
+                    # No previous message - skip orphaned tool result
+                    logger.warning(
+                        "Gemini sanitizer: Skipping orphaned tool result at start"
+                    )
+                    continue
+
+                last_role = last_non_system.get("role")
+
+                if last_role == "assistant" and last_non_system.get("tool_calls"):
+                    # Valid - tool result following assistant with tool_calls
+                    sanitized.append(msg)
+                elif last_role == "tool":
+                    # Multiple tool results in a row is fine (parallel tool calls)
+                    sanitized.append(msg)
+                else:
+                    # Tool result without preceding tool_call - skip it
+                    logger.warning(
+                        f"Gemini sanitizer: Skipping orphaned tool result (last_role={last_role})"
+                    )
+                    continue
+
+                continue
+
+            # Unknown role - include as-is
+            sanitized.append(msg)
+
+        # Final validation pass: ensure we don't end with an orphaned state
+        # If we end with assistant+tool_calls but no tool results, that's okay
+        # (Gemini will understand we're asking it to make tool calls)
+
+        # However, ensure we have at least one user message for valid conversation
+        has_user = any(m.get("role") == "user" for m in sanitized)
+        if not has_user:
+            logger.warning(
+                "Gemini sanitizer: No user message found, conversation may be invalid"
+            )
+
+        return sanitized
 
     @staticmethod
     def _extract_json_payload_from_content(content: str) -> str | None:
@@ -83,28 +252,49 @@ class LLMClient:
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
-            return None
+            # Try json_repair for malformed payloads
+            try:
+                data = json_repair.repair_json(payload, return_objects=True)
+                if isinstance(data, str):
+                    data = json.loads(data)
+            except Exception:
+                return None
 
-        def _coerce_args(value: Any) -> dict[str, Any]:
+        def _coerce_args(value: Any) -> dict[str, Any] | None:
+            """Coerce arguments to dict, returning None if parsing fails completely."""
             if value is None:
                 return {}
             if isinstance(value, dict):
                 return value
             if isinstance(value, str):
+                # Try standard parsing first
                 try:
                     parsed = json.loads(value)
                     return parsed if isinstance(parsed, dict) else {}
                 except json.JSONDecodeError:
-                    return {}
+                    pass
+                # Try json_repair for malformed JSON
+                try:
+                    repaired = json_repair.repair_json(value, return_objects=True)
+                    if isinstance(repaired, dict):
+                        return repaired
+                    if isinstance(repaired, str):
+                        parsed = json.loads(repaired)
+                        return parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    pass
+                # Return None to indicate unparseable (caller can decide to skip)
+                return None
             return {}
 
-        def _extract_call(obj: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        def _extract_call(obj: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
             # Common "manual tool call" formats we want to tolerate:
             # 1) {"type":"function","name":"list_behaviors","parameters":{...}}
             # 2) {"type":"function","function":{"name":"list_behaviors","arguments":"{...}"}}
             # 3) {"tool_calls":[{"type":"function","function":{...}}, ...]}
+            # Returns (name, args) where args is None if parsing failed completely
             name = None
-            args: dict[str, Any] = {}
+            args: dict[str, Any] | None = {}
 
             if isinstance(obj.get("function"), dict):
                 fn = obj["function"]
@@ -116,7 +306,8 @@ class LLMClient:
                 elif isinstance(obj.get("tool_name"), str):
                     name = obj["tool_name"]
                 args = _coerce_args(obj.get("arguments"))
-                if not args:
+                # Only try parameters if arguments was empty dict (not None which means parse failure)
+                if args is not None and not args:
                     args = _coerce_args(obj.get("parameters"))
 
             # Require explicit intent to call a function/tool
@@ -139,6 +330,12 @@ class LLMClient:
         for idx, obj in enumerate(objects):
             name, args = _extract_call(obj)
             if not name:
+                continue
+            # Skip tool calls with unparseable arguments (args is None)
+            if args is None:
+                logger.warning(
+                    f"Skipping tool call '{name}' from content due to unparseable arguments"
+                )
                 continue
             tool_calls.append(
                 ToolCall(
@@ -177,7 +374,7 @@ class LLMClient:
         # Configure fallback providers (used when primary provider fails)
         self._fallback_providers: list[str] = []
         if self.config.gemini_api_key:
-            self._fallback_providers.append("gemini/gemini-2.0-flash")
+            self._fallback_providers.append("gemini/gemini-3-flash-preview")
 
         self._configure_litellm()
 
@@ -214,7 +411,7 @@ class LLMClient:
         Initializes the Gemini client eagerly (instead of lazily) so that
         failover to Gemini is instant when the primary provider is exhausted.
         """
-        if self.config.gemini_api_key and "gemini/gemini-2.0-flash" in self._fallback_providers:
+        if self.config.gemini_api_key and "gemini/gemini-3-flash-preview" in self._fallback_providers:
             try:
                 # Pre-initialize the Gemini client by accessing litellm's internal client cache
                 # This triggers lazy initialization now rather than at failover time
@@ -230,6 +427,13 @@ class LLMClient:
         """
         Parse tool calls from LLM response.
 
+        Uses json_repair to handle malformed JSON from LLMs (common with code
+        arguments containing unescaped newlines, special characters, etc.).
+
+        If parsing still fails after repair, the tool call is SKIPPED rather
+        than called with empty arguments (which would cause "missing required
+        argument" errors).
+
         Args:
             response: Raw LiteLLM response.
 
@@ -244,13 +448,15 @@ class LLMClient:
         tool_calls = []
         for tc in message.tool_calls:
             # Parse arguments from JSON string
-            try:
-                args = json.loads(tc.function.arguments)
-            except json.JSONDecodeError:
+            args = self._parse_json_arguments(tc.function.arguments, tc.function.name)
+
+            # Skip tool calls where argument parsing failed completely
+            # This prevents calling tools with empty {} when required args are missing
+            if args is None:
                 logger.warning(
-                    f"Failed to parse tool arguments: {tc.function.arguments}"
+                    f"Skipping tool call '{tc.function.name}' due to unparseable arguments"
                 )
-                args = {}
+                continue
 
             tool_calls.append(
                 ToolCall(
@@ -261,6 +467,154 @@ class LLMClient:
             )
 
         return tool_calls if tool_calls else None
+
+    def _parse_json_arguments(self, raw_args: str, tool_name: str) -> Optional[dict[str, Any]]:
+        """
+        Parse JSON arguments with robust error recovery.
+
+        Uses a multi-stage approach:
+        1. Try standard json.loads first (fastest path for valid JSON)
+        2. Use json_repair library for malformed JSON (handles LLM quirks)
+        3. Try manual repairs for common issues (unescaped newlines in strings)
+        4. Return None if all attempts fail (caller should skip the tool call)
+
+        Args:
+            raw_args: Raw JSON string from LLM tool call
+            tool_name: Name of the tool (for logging)
+
+        Returns:
+            Parsed arguments dict, or None if parsing failed completely
+        """
+        if not raw_args or raw_args.strip() == "":
+            return {}
+
+        # Stage 1: Try standard parsing first (handles 95%+ of cases)
+        try:
+            result = json.loads(raw_args)
+            if isinstance(result, dict):
+                return result
+            logger.warning(
+                f"Tool '{tool_name}' arguments parsed to non-dict type: {type(result)}"
+            )
+            return {}
+        except json.JSONDecodeError:
+            pass
+
+        # Stage 2: Use json_repair library (designed for LLM output)
+        # This handles: missing quotes, trailing commas, unescaped chars, etc.
+        try:
+            repaired = json_repair.repair_json(raw_args, return_objects=True)
+            if isinstance(repaired, dict):
+                logger.info(
+                    f"Successfully repaired malformed JSON for tool '{tool_name}'"
+                )
+                return repaired
+            elif isinstance(repaired, str):
+                # repair_json returned a string, try to parse it
+                result = json.loads(repaired)
+                if isinstance(result, dict):
+                    logger.info(
+                        f"Successfully repaired malformed JSON for tool '{tool_name}'"
+                    )
+                    return result
+        except Exception as e:
+            logger.debug(f"json_repair failed for tool '{tool_name}': {e}")
+
+        # Stage 3: Manual repair for specific patterns
+        # Handle literal newlines in string values (common in code arguments)
+        try:
+            # Fix unescaped newlines inside JSON strings
+            fixed = self._fix_unescaped_newlines_in_strings(raw_args)
+            if fixed != raw_args:
+                result = json.loads(fixed)
+                if isinstance(result, dict):
+                    logger.info(
+                        f"Fixed unescaped newlines in JSON for tool '{tool_name}'"
+                    )
+                    return result
+        except Exception as e:
+            logger.debug(f"Manual newline fix failed for tool '{tool_name}': {e}")
+
+        # Stage 4: All parsing attempts failed
+        # Log the first 500 chars for debugging (truncate to avoid log spam)
+        preview = raw_args[:500] + "..." if len(raw_args) > 500 else raw_args
+        logger.error(
+            f"Failed to parse tool arguments for '{tool_name}' after all repair attempts. "
+            f"Raw args preview: {preview}"
+        )
+        return None
+
+    def _fix_unescaped_newlines_in_strings(self, json_str: str) -> str:
+        """
+        Fix unescaped newlines that appear inside JSON string values.
+
+        LLMs sometimes output JSON with literal newlines in string values instead
+        of escaped \\n. This function attempts to fix that while preserving the
+        JSON structure.
+
+        Args:
+            json_str: Raw JSON string that may have unescaped newlines
+
+        Returns:
+            JSON string with newlines properly escaped inside string values
+        """
+        # Strategy: Find string values and escape any literal newlines within them
+        # This is a simplified approach that handles the most common case:
+        # {"code": "line1\nline2"} where the newline is literal
+
+        result = []
+        in_string = False
+        escape_next = False
+        i = 0
+
+        while i < len(json_str):
+            char = json_str[i]
+
+            if escape_next:
+                result.append(char)
+                escape_next = False
+                i += 1
+                continue
+
+            if char == '\\':
+                result.append(char)
+                escape_next = True
+                i += 1
+                continue
+
+            if char == '"':
+                in_string = not in_string
+                result.append(char)
+                i += 1
+                continue
+
+            # If we're inside a string and hit a literal newline, escape it
+            if in_string and char == '\n':
+                result.append('\\n')
+                i += 1
+                continue
+
+            if in_string and char == '\r':
+                # Handle \r\n (Windows) or lone \r
+                if i + 1 < len(json_str) and json_str[i + 1] == '\n':
+                    result.append('\\n')
+                    i += 2
+                    continue
+                else:
+                    result.append('\\n')
+                    i += 1
+                    continue
+
+            # Handle tab characters inside strings
+            if in_string and char == '\t':
+                result.append('\\t')
+                i += 1
+                continue
+
+            result.append(char)
+            i += 1
+
+        return ''.join(result)
 
     async def chat(
         self,
@@ -320,14 +674,22 @@ class LLMClient:
                     last_error = e
                     error_str = str(e).lower()
                     is_rate_limit = "rate" in error_str or "traffic" in error_str or "capacity" in error_str
+                    # Treat server errors (502, 503, 504) as transient and retryable
+                    is_server_error = "502" in error_str or "503" in error_str or "504" in error_str or "bad gateway" in error_str or "service unavailable" in error_str
 
-                    if is_rate_limit and self._key_rotator and api_key:
+                    if (is_rate_limit or is_server_error) and self._key_rotator and api_key:
                         self._key_rotator.mark_exhausted(api_key)
-                        logger.warning(f"Rate limited on key, trying next ({self._key_rotator.available_count} keys remaining)")
+                        error_type = "rate limited" if is_rate_limit else "server error"
+                        logger.warning(f"{error_type.capitalize()} on key, trying next ({self._key_rotator.available_count} keys remaining)")
                         continue
+                    elif is_server_error:
+                        # Server error without key rotation - break to try fallbacks
+                        logger.warning(f"Server error on primary provider: {e}")
+                        break
                     else:
+                        # Non-retryable error - break to try fallbacks
                         logger.error(f"LLM request failed: {e}")
-                        raise
+                        break
 
         # All primary options exhausted - try fallback providers
         logger.warning("All Cerebras models/keys exhausted, trying fallback providers")
@@ -335,7 +697,17 @@ class LLMClient:
         for fallback_model in self._fallback_providers:
             try:
                 logger.info(f"Trying fallback provider: {fallback_model}")
-                return await self._make_request(fallback_model, messages, tools, api_key=None)
+
+                # Sanitize messages for Gemini's strict ordering requirements
+                if fallback_model.startswith("gemini/"):
+                    sanitized_messages = self._sanitize_messages_for_gemini(messages)
+                    logger.debug(
+                        f"Sanitized {len(messages)} messages to {len(sanitized_messages)} for Gemini"
+                    )
+                else:
+                    sanitized_messages = messages
+
+                return await self._make_request(fallback_model, sanitized_messages, tools, api_key=None)
             except Exception as fallback_error:
                 last_error = fallback_error
                 logger.warning(f"Fallback provider {fallback_model} failed: {fallback_error}")
@@ -359,12 +731,28 @@ class LLMClient:
         """
         models_tried = 0
         max_models = self._model_rotator.total_count
+        waited_for_recovery = False
 
         while models_tried < max_models:
             # Get current model
             try:
                 current_model_name = self._model_rotator.get_current_model()
             except RuntimeError as e:
+                recovery = getattr(self._model_rotator, "earliest_recovery_seconds", 0.0)
+                if (
+                    not waited_for_recovery
+                    and isinstance(recovery, (int, float))
+                    and recovery > 0.0
+                    and recovery <= 20.0
+                ):
+                    waited_for_recovery = True
+                    logger.warning(
+                        "All models exhausted; waiting briefly for recovery",
+                        extra={"wait_seconds": round(float(recovery), 2)},
+                    )
+                    await asyncio.sleep(float(recovery) + 0.1)
+                    continue
+
                 logger.warning(f"All models exhausted: {e}")
                 return None
 
@@ -373,6 +761,8 @@ class LLMClient:
 
             # Reset key rotator for fresh attempt with this model
             # (keys may have recovered or we're starting fresh with new model)
+            if self._key_rotator:
+                self._key_rotator.reset()
 
             # Try all keys for this model
             max_key_retries = self._key_rotator.total_count if self._key_rotator else 1
@@ -400,13 +790,16 @@ class LLMClient:
                 except Exception as e:
                     error_str = str(e).lower()
                     is_rate_limit = "rate" in error_str or "traffic" in error_str or "capacity" in error_str
+                    # Treat server errors (502, 503, 504) as transient and retryable
+                    is_server_error = "502" in error_str or "503" in error_str or "504" in error_str or "bad gateway" in error_str or "service unavailable" in error_str
 
-                    if is_rate_limit:
+                    if is_rate_limit or is_server_error:
                         if self._key_rotator and api_key:
                             self._key_rotator.mark_exhausted(api_key)
                             remaining = self._key_rotator.available_count
+                            error_type = "rate limited" if is_rate_limit else "server error"
                             logger.warning(
-                                f"Rate limited on {current_model_name} key, "
+                                f"{error_type.capitalize()} on {current_model_name} key, "
                                 f"{remaining} keys remaining"
                             )
                             if remaining == 0:
@@ -414,13 +807,15 @@ class LLMClient:
                                 break
                             continue
                         else:
-                            # No key rotation, model itself is rate limited
+                            # No key rotation, model itself has an error - try next model
                             keys_exhausted_for_model = max_key_retries
                             break
                     else:
-                        # Non-rate-limit error - don't retry
-                        logger.error(f"LLM request failed (non-rate-limit): {e}")
-                        raise
+                        # Non-retryable error - log and try fallbacks instead of raising
+                        logger.error(f"LLM request failed (non-retryable): {e}")
+                        # Mark model as exhausted and continue to try other models/fallbacks
+                        keys_exhausted_for_model = max_key_retries
+                        break
 
             # All keys exhausted for this model - mark model as exhausted and try next
             if keys_exhausted_for_model >= max_key_retries:
@@ -475,8 +870,36 @@ class LLMClient:
             params["tool_choice"] = "auto"
 
         logger.debug(f"Sending request to {model}")
+        def _looks_like_tool_schema_error(exc: Exception) -> bool:
+            # Providers differ, but schema issues tend to mention tool/function declarations.
+            text = str(exc) or ""
+            markers = (
+                "GenerateContentRequest.tools",
+                "function_declarations",
+                "function_declaration",
+                "INVALID_ARGUMENT",
+                "function call schema",
+                "tool schema",
+                "missing field",
+            )
+            return any(m in text for m in markers)
 
-        response = await litellm.acompletion(**params)
+        try:
+            response = await litellm.acompletion(**params)
+        except Exception as e:
+            # Some providers (notably Gemini) have a stricter function-calling JSON schema
+            # and will hard-fail the request if any tool schema is incompatible.
+            if tools and _looks_like_tool_schema_error(e):
+                logger.warning(
+                    "Provider rejected tool schema; retrying without tools (model=%s, error=%s)",
+                    model,
+                    str(e),
+                )
+                params.pop("tools", None)
+                params.pop("tool_choice", None)
+                response = await litellm.acompletion(**params)
+            else:
+                raise
 
         content = response.choices[0].message.content
         tool_calls = self._parse_tool_calls(response)

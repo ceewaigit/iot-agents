@@ -156,3 +156,21 @@ Thumbs.db
 data/
 *.db
 *.sqlite
+
+# Node.js / Remotion
+node_modules/
+dist/
+*.tsbuildinfo
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Remotion output
+src/iot_agent/remotion/out/
+/tmp/remotion-*/
+*.mp4
+*.webm
+
+# Remotion temp/cache
+.remotion/
+remotion-*.log

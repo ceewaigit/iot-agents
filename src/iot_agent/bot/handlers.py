@@ -158,51 +158,12 @@ async def _run_agent_and_reply(message: Message, user_id: int, query: str) -> No
         await answer_plain(message, "still initializing, try again in a sec")
         return
 
-    # Track which status messages we've sent to avoid duplicates
-    sent_statuses: set[str] = set()
-    # Track if we've sent an initial "thinking" message
-    sent_initial_status = False
-    # Timer task for delayed "thinking" message
-    thinking_task: asyncio.Task | None = None
-
-    async def send_thinking_after_delay(delay: float = 2.5) -> None:
-        """Send a 'thinking' message if operation takes too long."""
-        nonlocal sent_initial_status
-        await asyncio.sleep(delay)
-        if not sent_initial_status:
-            sent_initial_status = True
-            thinking_msgs = ["thinking...", "working on it...", "one sec...", "hmm let me see..."]
-            try:
-                await answer_plain(message, random.choice(thinking_msgs))
-            except Exception as e:
-                logger.warning(f"Failed to send thinking status: {e}")
-
-    async def send_tool_status(tool_name: str, status_msg: str) -> None:
-        """Send status message to user when a tool is called."""
-        nonlocal sent_initial_status, thinking_task
-        # Cancel the thinking timer since we now have a real tool status
-        if thinking_task and not thinking_task.done():
-            thinking_task.cancel()
-        sent_initial_status = True  # Tool status counts as initial status
-
-        # Send status for any tool that has a status message, not just a subset
-        if tool_name not in sent_statuses:
-            sent_statuses.add(tool_name)
-            try:
-                await answer_plain(message, status_msg)
-            except Exception as e:
-                logger.warning(f"Failed to send status: {e}")
-
-    # Set the callback on the agent for this request
-    original_callback = _sensor_agent.on_tool_call
-    _sensor_agent.on_tool_call = send_tool_status
+    # No intermittent status messages - just use typing indicator
+    # The typing indicator is maintained by maintain_typing_indicator()
 
     try:
         # Set current user context for tools (like remember)
         current_user_id.set(user_id)
-
-        # Start the delayed "thinking" message timer
-        thinking_task = asyncio.create_task(send_thinking_after_delay(2.5))
 
         # Build message with user's remembered notes if any
         user_notes = get_user_notes(user_id)
@@ -227,8 +188,8 @@ async def _run_agent_and_reply(message: Message, user_id: int, query: str) -> No
         # Add assistant response to context
         add_to_conversation(user_id, "assistant", response)
 
-        # Check tool results for images and send them
-        await send_images_from_tool_results(message, agent_response.tool_calls_made)
+        # Check tool results for images and videos and send them
+        await send_media_from_tool_results(message, agent_response.tool_calls_made)
 
         clean_response = strip_markdown(response)
         await send_long_message(message, clean_response)
@@ -240,14 +201,7 @@ async def _run_agent_and_reply(message: Message, user_id: int, query: str) -> No
         )
 
     finally:
-        # Cancel the thinking timer if still pending
-        if thinking_task and not thinking_task.done():
-            thinking_task.cancel()
-            try:
-                await thinking_task
-            except asyncio.CancelledError:
-                pass
-        _sensor_agent.on_tool_call = original_callback
+        pass  # Typing indicator is handled by the caller
 
 
 async def maintain_typing_indicator(
@@ -559,15 +513,24 @@ async def handle_photo_message(message: Message) -> None:
                 pass
 
 
-async def send_images_from_tool_results(
+async def send_media_from_tool_results(
     message: Message,
     tool_calls_made: list[dict],
 ) -> None:
     """
-    Check tool results for images and send them via Telegram.
+    Check tool results for images and videos and send them via Telegram.
 
-    Looks for 'image_path' or 'image_base64' fields in tool results
-    and sends them as photos.
+    Looks for:
+    - Images: 'image_path', 'image_base64', or 'images' array
+    - Videos: 'video_path', 'video_base64', or 'videos' array
+
+    For images array, items should have:
+        - "data": base64 encoded image
+        - "format": "png" or "jpg" (default: "png")
+
+    For videos array, items should have:
+        - "data": base64 encoded video
+        - "format": "mp4" or "webm" (default: "mp4")
 
     Args:
         message: The message to reply to
@@ -575,12 +538,12 @@ async def send_images_from_tool_results(
     """
     # Log at INFO level so this is visible in production
     await logger.ainfo(
-        "[IMAGE DEBUG] send_images_from_tool_results called",
+        "[MEDIA DEBUG] send_media_from_tool_results called",
         num_tool_calls=len(tool_calls_made) if tool_calls_made else 0,
     )
 
     if not tool_calls_made:
-        await logger.ainfo("[IMAGE DEBUG] No tool_calls_made to process - returning early")
+        await logger.ainfo("[MEDIA DEBUG] No tool_calls_made to process - returning early")
         return
 
     for tool_call in tool_calls_made:
@@ -604,18 +567,24 @@ async def send_images_from_tool_results(
 
         image_path = result.get("image_path")
         image_base64 = result.get("image_base64")
-
-        # Also check for images array (from run_code tool)
         images = result.get("images")
+
+        video_path = result.get("video_path")
+        video_base64 = result.get("video_base64")
+        videos = result.get("videos")
 
         # Log at INFO for visibility in production
         await logger.ainfo(
-            "[IMAGE DEBUG] Checking for images in tool result",
+            "[MEDIA DEBUG] Checking for images/videos in tool result",
             tool_name=tool_name,
             has_image_path=image_path is not None,
             has_image_base64=image_base64 is not None,
             has_images_array=images is not None,
             images_array_length=len(images) if isinstance(images, list) else None,
+            has_video_path=video_path is not None,
+            has_video_base64=video_base64 is not None,
+            has_videos_array=videos is not None,
+            videos_array_length=len(videos) if isinstance(videos, list) else None,
         )
 
         try:
@@ -709,6 +678,107 @@ async def send_images_from_tool_results(
                     images_type=type(images).__name__,
                 )
 
+            # Handle video_path - send video from file
+            if video_path and os.path.exists(video_path):
+                suffix = Path(video_path).suffix.lower().lstrip(".")
+                video_file = FSInputFile(video_path)
+                if suffix == "gif":
+                    await message.answer_animation(video_file)
+                else:
+                    await message.answer_video(video_file)
+                await logger.ainfo(
+                    "Sent video from file",
+                    user_id=message.from_user.id if message.from_user else None,
+                    video_path=video_path,
+                )
+                # Clean up temp file after sending
+                try:
+                    os.remove(video_path)
+                    await logger.adebug("Cleaned up temp video file", path=video_path)
+                except OSError as e:
+                    await logger.awarning(
+                        "Failed to clean up temp video file",
+                        path=video_path,
+                        error=str(e),
+                    )
+
+            # Handle video_base64 - send video from base64 data
+            elif video_base64:
+                video_data = base64.b64decode(video_base64)
+                vid_format = result.get("format", "mp4")
+                video_file = BufferedInputFile(video_data, filename=f"visualization.{vid_format}")
+                if vid_format == "gif":
+                    await message.answer_animation(video_file)
+                else:
+                    await message.answer_video(video_file)
+                await logger.ainfo(
+                    "Sent video from base64",
+                    user_id=message.from_user.id if message.from_user else None,
+                    data_size=len(video_data),
+                )
+
+            # Handle videos array (similar to images array)
+            if videos and isinstance(videos, list):
+                await logger.ainfo(
+                    "[VIDEO DEBUG] Processing videos array",
+                    tool_name=tool_name,
+                    num_videos=len(videos),
+                )
+                for idx, vid in enumerate(videos):
+                    await logger.adebug(
+                        "Processing video from array",
+                        tool_name=tool_name,
+                        video_index=idx,
+                        vid_type=type(vid).__name__,
+                        vid_keys=list(vid.keys()) if isinstance(vid, dict) else None,
+                    )
+                    if not isinstance(vid, dict):
+                        await logger.adebug(
+                            "Skipping video - not a dict",
+                            tool_name=tool_name,
+                            video_index=idx,
+                        )
+                        continue
+                    vid_data_b64 = vid.get("data")
+                    if not vid_data_b64:
+                        await logger.adebug(
+                            "Skipping video - no 'data' field",
+                            tool_name=tool_name,
+                            video_index=idx,
+                            available_keys=list(vid.keys()),
+                        )
+                        continue
+                    vid_format = vid.get("format", "mp4")
+                    video_num = idx + 1
+                    video_data = base64.b64decode(vid_data_b64)
+                    await logger.adebug(
+                        "About to send video",
+                        tool_name=tool_name,
+                        video_index=idx,
+                        video_num=video_num,
+                        format=vid_format,
+                        data_size_bytes=len(video_data),
+                    )
+                    video_file = BufferedInputFile(
+                        video_data, filename=f"visualization_{video_num}.{vid_format}"
+                    )
+                    if vid_format == "gif":
+                        await message.answer_animation(video_file)
+                    else:
+                        await message.answer_video(video_file)
+                    await logger.ainfo(
+                        "Sent video from videos array",
+                        user_id=message.from_user.id if message.from_user else None,
+                        video_num=video_num,
+                        data_size=len(video_data),
+                    )
+            elif videos is not None:
+                await logger.adebug(
+                    "videos field exists but is not a list",
+                    tool_name=tool_name,
+                    videos_type=type(videos).__name__,
+                )
+
             # Handle html_outputs from run_code tool (log only - Telegram can't display HTML)
             html_outputs = result.get("html_outputs")
             if html_outputs and isinstance(html_outputs, list):
@@ -743,10 +813,14 @@ async def send_images_from_tool_results(
 
         except Exception as e:
             await logger.aerror(
-                "Error sending image",
+                "Error sending media (image/video)",
                 error=str(e),
                 tool_name=tool_call.get("name"),
             )
+
+
+# Backwards compatibility alias
+send_images_from_tool_results = send_media_from_tool_results
 
 
 def split_into_chat_chunks(

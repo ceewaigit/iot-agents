@@ -137,6 +137,13 @@ class ModelRotator:
                 del self._exhausted[model]
 
     @property
+    def earliest_recovery_seconds(self) -> float:
+        """Seconds until the next exhausted model recovers."""
+        with self._lock:
+            self._recover_expired()
+            return self._earliest_recovery()
+
+    @property
     def available_count(self) -> int:
         """Number of non-exhausted models currently available."""
         with self._lock:

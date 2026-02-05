@@ -1,8 +1,13 @@
 """Tool registry for IoT Agent with dynamic sensor discovery."""
 
 import asyncio
+import base64
 import json
+import os
 import structlog
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Awaitable, Optional
@@ -86,6 +91,31 @@ def set_workspace(workspace: WorkspaceManager) -> None:
     """Set the global workspace manager instance."""
     global _workspace
     _workspace = workspace
+
+
+# =============================================================================
+# Remotion Animation Reference Guide
+# =============================================================================
+
+REMOTION_ANIMATION_GUIDE = '''
+## Remotion Animation (Condensed)
+
+**Imports:** `import {AbsoluteFill, useCurrentFrame, useVideoConfig, interpolate, spring, Easing} from 'remotion';`
+
+**Core Pattern:**
+```tsx
+const frame = useCurrentFrame();
+const {fps} = useVideoConfig();
+const opacity = interpolate(frame, [0, 30], [0, 1], {extrapolateRight: 'clamp'});
+const scale = spring({frame, fps, config: {damping: 12, stiffness: 100}});
+```
+
+**Common Animations:**
+- Fade: `interpolate(frame, [0, 30], [0, 1], {extrapolateRight: 'clamp'})`
+- Slide: `interpolate(frame, [0, 30], [50, 0], {extrapolateRight: 'clamp', easing: Easing.out(Easing.cubic)})`
+- Spring: `spring({frame, fps, config: {damping: 10, stiffness: 100}})`
+- Stagger: `interpolate(frame, [i*5, i*5+15], [0, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})`
+'''
 
 
 # =============================================================================
@@ -519,12 +549,145 @@ class ToolRegistry:
         self._schema_cache: list[dict[str, Any]] | None = None
         self._last_schema_update: datetime | None = None
 
+        # Remotion runtime management (used by render_video tool)
+        self._remotion_process: asyncio.subprocess.Process | None = None
+        self._remotion_lock = asyncio.Lock()
+        self._remotion_log_path = Path(tempfile.gettempdir()) / "iot-agent-remotion.log"
+
         # Set module-level workspace for handlers
         if workspace is not None:
             set_workspace(workspace)
 
         # Register default sensor tools
         self._register_default_tools()
+
+    async def _check_remotion_health(self, base_url: str) -> bool:
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                resp = await client.get(f"{base_url}/health")
+                return resp.status_code == 200
+        except Exception:
+            return False
+
+    async def _ensure_remotion_runtime(
+        self,
+        base_url: str,
+        startup_timeout_seconds: float = 15.0,
+    ) -> tuple[bool, str | None]:
+        """Ensure the Remotion render API is reachable; optionally auto-start it."""
+        if await self._check_remotion_health(base_url):
+            return True, None
+
+        auto_start = os.getenv("REMOTION_AUTO_START", "true").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if not auto_start:
+            return (
+                False,
+                "Remotion render server is not running. Start it with "
+                "`cd src/iot_agent/remotion && npm run render` (or set REMOTION_AUTO_START=true).",
+            )
+
+        async with self._remotion_lock:
+            # Another task may have started it while we waited for the lock.
+            if await self._check_remotion_health(base_url):
+                return True, None
+
+            # If we previously started a process and it's still alive, just wait for health.
+            if self._remotion_process is None or self._remotion_process.returncode is not None:
+                remotion_dir = Path(__file__).resolve().parents[1] / "remotion"
+                if not remotion_dir.exists():
+                    return False, f"Remotion project directory not found at {remotion_dir}"
+
+                parsed = urlparse(base_url)
+                port = parsed.port or 3456
+
+                env = os.environ.copy()
+                env["REMOTION_PORT"] = str(port)
+
+                log_fh = None
+                try:
+                    try:
+                        log_fh = open(self._remotion_log_path, "ab", buffering=0)
+                    except Exception:
+                        log_fh = None
+
+                    # Prefer running a compiled JS server (avoids tsx IPC issues in some sandboxes).
+                    dist_entry = remotion_dir / "dist" / "render-api.js"
+                    src_entry = remotion_dir / "src" / "render-api.ts"
+                    needs_build = not dist_entry.exists()
+                    if not needs_build and src_entry.exists():
+                        try:
+                            needs_build = dist_entry.stat().st_mtime < src_entry.stat().st_mtime
+                        except OSError:
+                            needs_build = True
+
+                    if needs_build:
+                        build_proc = await asyncio.create_subprocess_exec(
+                            "npm",
+                            "run",
+                            "build",
+                            cwd=str(remotion_dir),
+                            env=env,
+                            stdout=log_fh or asyncio.subprocess.DEVNULL,
+                            stderr=log_fh or asyncio.subprocess.DEVNULL,
+                        )
+                        build_rc = await build_proc.wait()
+                        if build_rc != 0:
+                            return (
+                                False,
+                                f"Failed to build Remotion server (exit_code={build_rc}). Check log: {self._remotion_log_path}",
+                            )
+                        if not dist_entry.exists():
+                            return (
+                                False,
+                                f"Remotion build succeeded but {dist_entry} was not created. Check log: {self._remotion_log_path}",
+                            )
+
+                    self._remotion_process = await asyncio.create_subprocess_exec(
+                        "node",
+                        str(dist_entry),
+                        cwd=str(remotion_dir),
+                        env=env,
+                        stdout=log_fh or asyncio.subprocess.DEVNULL,
+                        stderr=log_fh or asyncio.subprocess.DEVNULL,
+                    )
+                    logger.info(
+                        "Started Remotion render server",
+                        base_url=base_url,
+                        pid=getattr(self._remotion_process, "pid", None),
+                        log_path=str(self._remotion_log_path),
+                    )
+                except FileNotFoundError:
+                    return False, "npm not found. Install Node.js/npm or start the Remotion server manually."
+                except Exception as e:
+                    return False, f"Failed to start Remotion server: {e}"
+                finally:
+                    if log_fh is not None:
+                        try:
+                            log_fh.close()
+                        except Exception:
+                            pass
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + startup_timeout_seconds
+            while loop.time() < deadline:
+                if await self._check_remotion_health(base_url):
+                    return True, None
+                if self._remotion_process is not None and self._remotion_process.returncode is not None:
+                    return (
+                        False,
+                        f"Remotion server exited early (code={self._remotion_process.returncode}). "
+                        f"Check log: {self._remotion_log_path}",
+                    )
+                await asyncio.sleep(0.5)
+
+        return False, f"Remotion runtime not available. Make sure the render server is running at {base_url}"
 
     def register(
         self,
@@ -790,16 +953,47 @@ class ToolRegistry:
             # Check if we're in mock mode first
             if _is_mock_mode():
                 logger.warning("⚠️ NO HARDWARE CONNECTED - cannot list real sensors")
-                return {
-                    "error": "No hardware connected",
-                    "hardware_status": "disconnected",
-                    "message": "Cannot list sensors because no hardware is connected.",
-                    "suggestions": [
-                        "Check if the Arduino/sensor board is plugged in",
-                        "Verify the correct serial port is configured",
-                        "Close any Serial Monitor or other apps using the port",
-                    ],
-                }
+
+                # Actually check if historical data exists
+                historical_info = {"available": False, "sensor_types": [], "total_readings": 0}
+                if self.timeseries_store is not None:
+                    try:
+                        # Check what data we have stored
+                        buffer = self.timeseries_store._buffer
+                        if buffer:
+                            sensor_types = list(set(r.sensor_type for r in buffer))
+                            oldest = min(r.timestamp for r in buffer)
+                            newest = max(r.timestamp for r in buffer)
+                            historical_info = {
+                                "available": True,
+                                "sensor_types": sensor_types,
+                                "total_readings": len(buffer),
+                                "oldest_reading": oldest.isoformat(),
+                                "newest_reading": newest.isoformat(),
+                            }
+                    except Exception as e:
+                        logger.warning(f"Error checking historical data: {e}")
+
+                if historical_info["available"]:
+                    return {
+                        "error": "No hardware connected - but HISTORICAL DATA IS AVAILABLE",
+                        "hardware_status": "disconnected",
+                        "message": f"Cannot list live sensors (no hardware). BUT I found {historical_info['total_readings']} stored readings!",
+                        "historical_data": historical_info,
+                        "use_instead": f"Use query_sensor_history to access stored data. Available sensor types: {', '.join(historical_info['sensor_types'])}",
+                        "example": f"query_sensor_history(sensor_type='{historical_info['sensor_types'][0] if historical_info['sensor_types'] else 'temperature'}', hours=72)",
+                    }
+                else:
+                    return {
+                        "error": "No hardware connected and no historical data found",
+                        "hardware_status": "disconnected",
+                        "message": "Cannot list sensors - no hardware connected AND no stored historical data available.",
+                        "historical_data": historical_info,
+                        "suggestions": [
+                            "Connect the Arduino/sensor board",
+                            "Check if data files exist in ./data/ directory",
+                        ],
+                    }
 
             if self.sensor_manager:
                 # Try to get comprehensive sensor info
@@ -825,16 +1019,41 @@ class ToolRegistry:
         async def handle_read_sensors(sensor_types: list[str] | None = None) -> dict:
             if _is_mock_mode():
                 logger.warning("⚠️ NO HARDWARE CONNECTED - cannot read real sensor data")
+
+                # Actually check if historical data exists
+                historical_info = {"available": False, "sensor_types": [], "total_readings": 0}
+                if self.timeseries_store is not None:
+                    try:
+                        buffer = self.timeseries_store._buffer
+                        if buffer:
+                            available_types = list(set(r.sensor_type for r in buffer))
+                            oldest = min(r.timestamp for r in buffer)
+                            newest = max(r.timestamp for r in buffer)
+                            historical_info = {
+                                "available": True,
+                                "sensor_types": available_types,
+                                "total_readings": len(buffer),
+                                "oldest_reading": oldest.isoformat(),
+                                "newest_reading": newest.isoformat(),
+                            }
+                    except Exception as e:
+                        logger.warning(f"Error checking historical data: {e}")
+
+                if historical_info["available"]:
+                    return {
+                        "error": "No hardware connected - but HISTORICAL DATA IS AVAILABLE",
+                        "hardware_status": "disconnected",
+                        "message": f"Cannot read LIVE sensor data (no hardware). BUT I found {historical_info['total_readings']} stored readings from previous sessions!",
+                        "historical_data": historical_info,
+                        "use_instead": f"Use query_sensor_history to access stored data. Available: {', '.join(historical_info['sensor_types'])}",
+                        "example": f"query_sensor_history(sensor_type='{historical_info['sensor_types'][0] if historical_info['sensor_types'] else 'temperature'}', hours=72)",
+                    }
+
                 return {
-                    "error": "No hardware connected",
+                    "error": "No hardware connected and no historical data found",
                     "hardware_status": "disconnected",
-                    "message": "Cannot read sensor data because no hardware is connected. The sensor board may be unplugged, the serial port may be incorrect, or another application may be using the port.",
-                    "suggestions": [
-                        "Check if the Arduino/sensor board is plugged in",
-                        "Verify the correct serial port is configured",
-                        "Close any Serial Monitor or other apps using the port",
-                        "Try running /status to see connection details",
-                    ],
+                    "message": "Cannot read sensor data - no hardware connected AND no stored historical data available.",
+                    "historical_data": historical_info,
                     "alternative_actions": [
                         "I can fetch weather data from online APIs instead",
                         "I can fetch air quality data from online APIs",
@@ -1487,7 +1706,7 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
             # Local sensor history tool
             Tool(
                 name="query_sensor_history",
-                description="Query historical sensor data from local Arduino storage. Returns readings with timestamps, plus stats (min/max/avg) and trend (rising/falling/stable). Use this to get local data, then combine with external data from fetch_url for comparison visualizations.",
+                description="Query historical sensor data from stored data files (works WITHOUT hardware connected). Returns readings with timestamps, plus stats (min/max/avg) and trend (rising/falling/stable). Use this for past data, trends, insights, and history - it reads from disk storage, not live hardware. Combine with external data from fetch_url for comparison visualizations.",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1791,7 +2010,7 @@ Example - Environment dashboard:
     {"type": "gauge", "value": 30.76, "label": "Temperature", "unit": "°C", "min": 0, "max": 50, "sensor_type": "temperature"},
     {"type": "gauge", "value": 65.2, "label": "Humidity", "unit": "%", "min": 0, "max": 100, "sensor_type": "humidity"},
     {"type": "metric", "value": 1013, "label": "Pressure", "unit": "hPa"},
-    {"type": "sparkline", "values": [28, 29, 30, 29.5, 30.76], "label": "Temp Trend", "sensor_type": "temperature"}
+    {"type": "sparkline", "values": [{"value": 28}, {"value": 29}, {"value": 30}, {"value": 29.5}, {"value": 30.76}], "label": "Temp Trend", "sensor_type": "temperature"}
   ],
   "layout": "grid",
   "title": "Environment Summary"
@@ -1826,7 +2045,15 @@ The sensor_type field auto-applies correct colors and thresholds (temperature=re
                                     },
                                     "values": {
                                         "type": "array",
-                                        "description": "Array of values (for sparkline) or {label, value} objects (for bar)",
+                                        "description": "Data points for sparklines/bars. Use objects with a required numeric 'value' and optional 'label'. For sparklines, omit 'label'. For bar charts, include both.",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": {"type": "string", "description": "Label for a bar (optional for sparkline points)"},
+                                                "value": {"type": "number", "description": "Numeric value for this point/bar"},
+                                            },
+                                            "required": ["value"],
+                                        },
                                     },
                                     "label": {
                                         "type": "string",
@@ -1889,6 +2116,67 @@ The sensor_type field auto-applies correct colors and thresholds (temperature=re
                         },
                     },
                     "required": ["components"],
+                },
+            ),
+            # =================================================================
+            # Video Generation Tool
+            # =================================================================
+            Tool(
+                name="render_video",
+                description=f"""Creates animated videos from Remotion TSX. Animation is MANDATORY - static JSX fails.
+
+{REMOTION_ANIMATION_GUIDE}
+WRONG (static): `const MyVideo = () => <h1>Text</h1>;`
+RIGHT (animated):
+```tsx
+const MyVideo = () => {{
+  const frame = useCurrentFrame();
+  const opacity = interpolate(frame, [0, 30], [0, 1], {{extrapolateRight: 'clamp'}});
+  return <AbsoluteFill style={{{{backgroundColor: '#000'}}}}><h1 style={{{{opacity}}}}>Text</h1></AbsoluteFill>;
+}};
+export default MyVideo;
+```
+Requirements: default-export component, useCurrentFrame(), interpolate()/spring() for motion.""",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "description": "Complete Remotion TSX code with ANIMATION. MUST: (1) import useCurrentFrame, interpolate from 'remotion', (2) call useCurrentFrame() to get frame number, (3) use interpolate(frame, ...) or spring() to animate CSS properties. Static JSX without animation hooks is NOT acceptable.",
+                        },
+                        "duration_seconds": {
+                            "type": "number",
+                            "description": "Video duration in seconds",
+                            "default": 5,
+                        },
+                        "fps": {
+                            "type": "number",
+                            "description": "Frames per second",
+                            "default": 30,
+                        },
+                        "width": {
+                            "type": "number",
+                            "description": "Video width in pixels",
+                            "default": 1080,
+                        },
+                        "height": {
+                            "type": "number",
+                            "description": "Video height in pixels",
+                            "default": 1080,
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["mp4", "webm", "gif"],
+                            "description": "Output format",
+                            "default": "mp4",
+                        },
+                        "preset": {
+                            "type": "string",
+                            "enum": ["square", "vertical", "landscape", "preview"],
+                            "description": "Convenience render preset.",
+                        },
+                    },
+                    "required": ["code"],
                 },
             ),
         ]
@@ -2219,7 +2507,66 @@ description: {description}
         ) -> dict:
             """Create an Apple Watch Health-style visualization."""
             from iot_agent.visualization.renderer import create_visual as render_visual
+
+            def _normalize_components(raw_components: list[dict]) -> list[dict]:
+                """Normalize component payloads for renderer compatibility.
+
+                Some providers (notably Gemini) require stricter JSON-schema shapes for tool
+                parameters. In particular, `values` is represented as a list of objects
+                with a numeric `value`. This normalizes both legacy and strict shapes into
+                what the renderer expects.
+                """
+                normalized: list[dict] = []
+
+                for component in raw_components or []:
+                    if not isinstance(component, dict):
+                        continue
+
+                    comp = dict(component)
+                    comp_type = comp.get("type")
+                    values = comp.get("values")
+
+                    if comp_type == "sparkline" and isinstance(values, list):
+                        # Allow either [1,2,3] or [{"value":1}, ...]
+                        if values and isinstance(values[0], dict):
+                            extracted: list[float] = []
+                            for item in values:
+                                if not isinstance(item, dict):
+                                    continue
+                                v = item.get("value")
+                                if isinstance(v, (int, float)):
+                                    extracted.append(float(v))
+                            comp["values"] = extracted
+
+                    if comp_type == "bar" and isinstance(values, list):
+                        # Allow either [{"label":"A","value":1}] or [1,2,3] (legacy)
+                        if values and not isinstance(values[0], dict):
+                            converted = []
+                            for i, v in enumerate(values):
+                                if isinstance(v, (int, float)):
+                                    converted.append({"label": f"Item {i+1}", "value": float(v)})
+                            comp["values"] = converted
+                        elif values and isinstance(values[0], dict):
+                            # Ensure required keys exist
+                            fixed = []
+                            for i, item in enumerate(values):
+                                if not isinstance(item, dict):
+                                    continue
+                                v = item.get("value")
+                                if not isinstance(v, (int, float)):
+                                    continue
+                                label = item.get("label")
+                                fixed.append(
+                                    {"label": label if isinstance(label, str) and label else f"Item {i+1}", "value": float(v)}
+                                )
+                            comp["values"] = fixed
+
+                    normalized.append(comp)
+
+                return normalized
+
             try:
+                components = _normalize_components(components)
                 result = await render_visual(
                     components=components,
                     layout=layout,
@@ -2250,6 +2597,100 @@ description: {description}
                 return result
             except Exception as e:
                 logger.error("Failed to create visual", error=str(e))
+                return {"success": False, "error": str(e)}
+
+        # =================================================================
+        # Video Generation Handler
+        # =================================================================
+        async def handle_render_video(
+            code: str,
+            duration_seconds: float = 5,
+            fps: int = 30,
+            width: int = 1080,
+            height: int = 1080,
+            format: str = "mp4",
+            preset: str | None = None,
+        ) -> dict:
+            """Render a video from Remotion TSX code."""
+            import httpx
+
+            try:
+                port = int(os.getenv("REMOTION_PORT", "3456"))
+                base_url = f"http://localhost:{port}"
+                ok, hint = await self._ensure_remotion_runtime(base_url)
+                if not ok:
+                    logger.error("Remotion runtime not available", base_url=base_url, hint=hint)
+                    return {"success": False, "error": "Remotion runtime not available", "hint": hint}
+
+                # Send render request to the Remotion runtime
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    response = await client.post(
+                        f"{base_url}/render",
+                        json={
+                            "code": code,
+                            "duration": duration_seconds,
+                            "fps": fps,
+                            "width": width,
+                            "height": height,
+                            "format": format,
+                            "preset": preset,
+                        },
+                    )
+
+                    if response.status_code != 200:
+                        error_text = response.text
+                        logger.error(
+                            "Remotion render failed",
+                            status_code=response.status_code,
+                            error=error_text,
+                        )
+                        return {"success": False, "error": f"Render failed: {error_text}"}
+
+                    result = response.json()
+
+                    if not result.get("success"):
+                        return {"success": False, "error": result.get("error", "Unknown render error")}
+
+                    video_path = result.get("video_path")
+                    if not video_path:
+                        return {"success": False, "error": "No video path returned from renderer"}
+
+                    # Read the video file and encode as base64
+                    try:
+                        with open(video_path, "rb") as f:
+                            video_bytes = f.read()
+                        video_base64 = base64.b64encode(video_bytes).decode("utf-8")
+
+                        logger.info(
+                            "🎬 VIDEO RENDERED",
+                            duration_seconds=duration_seconds,
+                            fps=fps,
+                            width=width,
+                            height=height,
+                            video_size_bytes=len(video_bytes),
+                        )
+
+                        return {
+                            "success": True,
+                            "video_base64": video_base64,
+                            "format": format,
+                        }
+                    except FileNotFoundError:
+                        return {"success": False, "error": f"Video file not found at {video_path}"}
+                    except IOError as e:
+                        return {"success": False, "error": f"Failed to read video file: {e}"}
+
+            except httpx.ConnectError:
+                logger.error("Remotion runtime not available")
+                return {
+                    "success": False,
+                    "error": f"Remotion runtime not available. Make sure the render server is running at {base_url}",
+                }
+            except httpx.TimeoutException:
+                logger.error("Remotion render timed out")
+                return {"success": False, "error": "Video render timed out"}
+            except Exception as e:
+                logger.error("Failed to render video", error=str(e))
                 return {"success": False, "error": str(e)}
 
         # Register tools with handlers
@@ -2286,6 +2727,8 @@ description: {description}
             "set_output": handle_set_output,
             # Visualization middleware
             "create_visual": handle_create_visual,
+            # Video generation
+            "render_video": handle_render_video,
         }
 
         for tool in tools:
