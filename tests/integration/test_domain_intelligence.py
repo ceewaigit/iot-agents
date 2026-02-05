@@ -184,7 +184,7 @@ class TestEnhancedListSensorsResponse:
 
 
 class TestCheckConditionsForFlow:
-    """Test the check_conditions_for placeholder flow."""
+    """Test the check_conditions_for placeholder flow when hardware is not connected."""
 
     @pytest.fixture
     def event_loop(self):
@@ -193,71 +193,51 @@ class TestCheckConditionsForFlow:
         yield loop
         loop.close()
 
-    def test_check_conditions_for_cheese_storage(self, event_loop):
-        """Verify check_conditions_for('cheese_storage') returns proper assessment."""
+    def test_check_conditions_returns_error_when_no_hardware(self, event_loop):
+        """Verify check_conditions_for returns error state when hardware not connected."""
         result = event_loop.run_until_complete(
             placeholder_check_conditions_for("cheese_storage")
         )
 
-        # Should not have error
-        assert "error" not in result, f"Should not have error: {result.get('error')}"
+        # Should have error indicating hardware not connected
+        assert "error" in result, "Response should have 'error' field"
+        assert result["error"] == "Hardware not connected"
+        assert result.get("status") == "disconnected"
 
-        # Check required fields
+        # Should have purpose info
         assert "purpose" in result, "Response should have 'purpose' field"
         assert result["purpose"] == "cheese_storage"
 
-    def test_check_conditions_has_temperature_assessment(self, event_loop):
-        """Verify response has temperature assessment."""
+    def test_check_conditions_has_required_sensors_info(self, event_loop):
+        """Verify response indicates which sensors are required."""
         result = event_loop.run_until_complete(
             placeholder_check_conditions_for("cheese_storage")
         )
 
-        assert "assessments" in result, "Response should have 'assessments' field"
-        assessments = result["assessments"]
-
-        # Find temperature assessment
-        temp_assessments = [a for a in assessments if a.get("sensor") == "temperature"]
-        assert len(temp_assessments) > 0, (
-            "Response should include temperature assessment"
+        # Should list required and recommended sensors
+        assert "required_sensors" in result or "recommended_sensors" in result, (
+            "Response should indicate required/recommended sensors"
         )
 
-        temp = temp_assessments[0]
-        assert "value" in temp, "Temperature assessment should have 'value'"
-        assert "status" in temp, "Temperature assessment should have 'status'"
-
-    def test_check_conditions_has_overall_status(self, event_loop):
-        """Verify overall_status is present."""
+    def test_check_conditions_has_helpful_hint(self, event_loop):
+        """Verify response has hint about connecting hardware."""
         result = event_loop.run_until_complete(
             placeholder_check_conditions_for("cheese_storage")
         )
 
-        assert "overall_status" in result, "Response should have 'overall_status' field"
-
-        # Status should be one of the expected values
-        valid_statuses = ["optimal", "acceptable", "warning", "critical"]
-        assert result["overall_status"] in valid_statuses, (
-            f"overall_status should be one of {valid_statuses}"
+        assert "hint" in result or "message" in result, (
+            "Response should have hint or message about connecting hardware"
         )
 
-    def test_check_conditions_indicates_missing_sensors(self, event_loop):
-        """Verify response indicates missing sensors (humidity in placeholder mode)."""
+    def test_check_conditions_has_hardware_advice(self, event_loop):
+        """Verify response has hardware recommendations."""
         result = event_loop.run_until_complete(
             placeholder_check_conditions_for("cheese_storage")
         )
 
-        # The response should have assessments or indicate what's missing
-        # In placeholder mode, humidity sensor is simulated as available for assessment
-        # but missing_sensors field indicates recommended sensors
-
-        # Check that response structure allows for missing sensor indication
-        has_missing_info = (
-            "missing_sensors" in result or
-            "recommendations" in result or
-            any("humidity" in str(a).lower() for a in result.get("assessments", []))
-        )
-
-        assert has_missing_info, (
-            "Response should have structure for indicating sensor status/recommendations"
+        # Should have hardware advice for sensors
+        assert "hardware_advice" in result, (
+            "Response should have hardware_advice for required sensors"
         )
 
 
@@ -335,19 +315,22 @@ class TestFullConversationFlow:
         loop.close()
 
     def test_list_sensors_then_check_conditions_flow(self, event_loop):
-        """Test typical flow: list_sensors -> check_conditions_for."""
-        # Step 1: List sensors
+        """Test typical flow: list_sensors -> check_conditions_for (both return error when no hardware)."""
+        # Step 1: List sensors - should indicate hardware not connected
         sensors_result = event_loop.run_until_complete(placeholder_list_sensors())
 
         assert "sensors" in sensors_result
+        assert sensors_result.get("error") == "Hardware not connected"
+        assert sensors_result.get("available_count") == 0
 
-        # Step 2: Check conditions based on available sensors
+        # Step 2: Check conditions - should also indicate hardware not connected
         conditions_result = event_loop.run_until_complete(
             placeholder_check_conditions_for("cheese_storage")
         )
 
-        assert "overall_status" in conditions_result
-        assert "assessments" in conditions_result
+        assert conditions_result.get("error") == "Hardware not connected"
+        assert "purpose" in conditions_result
+        assert "hardware_advice" in conditions_result
 
     def test_list_sensors_then_suggest_missing_flow(self, event_loop):
         """Test flow: list_sensors -> suggest_missing_sensor for unavailable."""

@@ -67,7 +67,6 @@ from .registry import (
     CapabilityManifest,
     get_manifest,
     set_manifest,
-    reset_manifest,
 )
 from .assessor import FeasibilityAssessor, FeasibilityResult
 from .prompt_builder import CapabilityAwarePromptBuilder
@@ -82,7 +81,6 @@ __all__ = [
     "CapabilityManifest",
     "get_manifest",
     "set_manifest",
-    "reset_manifest",
     # Assessor
     "FeasibilityAssessor",
     "FeasibilityResult",

@@ -24,6 +24,47 @@ from .context_guard import ContextGuard, create_context_guard
 logger = structlog.get_logger()
 
 
+def _strip_image_data_for_memory(result: Any) -> Any:
+    """Strip base64 image data from tool results to prevent context bloat.
+
+    This function replaces large base64 image data with placeholders while
+    preserving the rest of the tool result metadata. This prevents image
+    data from consuming context tokens while still letting the LLM know
+    an image was generated.
+
+    Args:
+        result: The tool execution result (typically a dict).
+
+    Returns:
+        A copy of the result with base64 image data replaced by placeholders.
+    """
+    if not isinstance(result, dict):
+        return result
+
+    # Make a shallow copy to avoid mutating the original
+    stripped = result.copy()
+
+    # Check for "image_base64" field and replace with placeholder
+    if "image_base64" in stripped and stripped["image_base64"]:
+        stripped["image_base64"] = "[image data sent to user]"
+
+    # Check for "images" array (e.g., from run_code/create_visual tools)
+    # Format: {"images": [{"data": "base64...", "format": "png", "figure_num": 1}, ...]}
+    if "images" in stripped and isinstance(stripped["images"], list):
+        stripped_images = []
+        for img in stripped["images"]:
+            if isinstance(img, dict) and "data" in img and img["data"]:
+                # Replace the base64 data with placeholder, keep other metadata
+                img_copy = img.copy()
+                img_copy["data"] = "[image data sent to user]"
+                stripped_images.append(img_copy)
+            else:
+                stripped_images.append(img)
+        stripped["images"] = stripped_images
+
+    return stripped
+
+
 @dataclass
 class ToolExecutionGuard:
     """Prevent runaway failures and orphaned tool calls.
@@ -154,6 +195,27 @@ TOOL_STATUS_VARIATIONS = {
         "checking air quality",
         "looking at air conditions",
     ],
+    "render_dashboard": [
+        "creating a visual",
+        "putting together a dashboard",
+        "making something nice",
+    ],
+    "schedule_task": [
+        "setting that up",
+        "scheduling it now",
+    ],
+    "control_output": [
+        "controlling the device",
+        "adjusting settings",
+    ],
+    "read_workspace": [
+        "checking my notes",
+        "looking at my files",
+    ],
+    "write_workspace": [
+        "saving that",
+        "writing it down",
+    ],
 }
 
 # Sometimes just send a single emoji - more human
@@ -217,18 +279,27 @@ class AgentResponse:
 
 
 class ConversationMemory:
-    """Manages conversation history with a rolling window."""
+    """Manages conversation history with character-based context limits.
 
-    def __init__(self, max_size: int = 20, system_prompt: Optional[str] = None):
+    Uses ~4 chars = 1 token approximation for fast, no-API-call context management.
+    Target: 50,000 tokens = 200,000 characters (leaving room for response).
+    """
+
+    # Character limit: 50k tokens * 4 chars/token = 200k chars
+    DEFAULT_CHAR_LIMIT = 200_000
+
+    def __init__(self, max_size: int = 50, system_prompt: Optional[str] = None, char_limit: Optional[int] = None):
         """
         Initialize conversation memory.
 
         Args:
-            max_size: Maximum number of messages to keep (excluding system).
+            max_size: Deprecated, kept for API compatibility. Use char_limit instead.
             system_prompt: Optional system prompt to always include first.
+            char_limit: Maximum characters for conversation (default 200,000 = ~50k tokens).
         """
-        self.max_size = max_size
+        self.max_size = max_size  # Kept for compatibility but not used
         self.system_prompt = system_prompt
+        self.char_limit = char_limit or self.DEFAULT_CHAR_LIMIT
         self._messages: list[dict[str, Any]] = []
 
     def add(self, message: dict[str, Any]) -> None:
@@ -252,45 +323,21 @@ class ConversationMemory:
         self._trim()
 
     def _trim(self) -> None:
-        """Trim messages to max_size, keeping most recent.
+        """Trim messages by character count, removing oldest first.
 
-        Ensures tool call sequences are not split - a tool response message
-        must always be preceded by its corresponding assistant message with
-        tool_calls. This prevents errors when falling back to providers like
-        Gemini that validate tool call/response pairing.
+        Fast implementation: uses json.dumps length, no regex, no API calls.
+        Never removes system prompt (handled separately in get_messages).
         """
-        if len(self._messages) > self.max_size:
-            # Start with the basic trim
-            start_idx = len(self._messages) - self.max_size
+        if not self._messages:
+            return
 
-            # Find a safe cut point that doesn't orphan tool messages
-            # Move forward until we find a message that isn't a tool response
-            # (i.e., find the first message that can safely start a conversation)
-            while start_idx < len(self._messages):
-                msg = self._messages[start_idx]
-                if msg.get("role") != "tool":
-                    # Also check if this is an assistant message with tool_calls
-                    # If so, we need to include any following tool responses
-                    if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                        # This assistant message has tool_calls - it's safe to start here
-                        # as long as the following tool responses are included
-                        break
-                    else:
-                        # Safe to start here (user message, or assistant without tool_calls)
-                        break
-                # This is a tool response - skip it to find a safe start point
-                start_idx += 1
+        # Calculate total character count
+        total_chars = sum(len(json.dumps(msg)) for msg in self._messages)
 
-            # If we've moved past all messages, just keep the last few
-            if start_idx >= len(self._messages):
-                start_idx = len(self._messages) - self.max_size
-                # As a fallback, at least skip orphaned tool messages at the start
-                while start_idx < len(self._messages) - 1:
-                    if self._messages[start_idx].get("role") != "tool":
-                        break
-                    start_idx += 1
-
-            self._messages = self._messages[start_idx:]
+        # Remove oldest messages until under limit
+        while total_chars > self.char_limit and len(self._messages) > 1:
+            removed = self._messages.pop(0)
+            total_chars -= len(json.dumps(removed))
 
     def get_messages(self) -> list[dict[str, Any]]:
         """
@@ -315,6 +362,10 @@ class ConversationMemory:
     def __len__(self) -> int:
         """Return number of messages (excluding system)."""
         return len(self._messages)
+
+    def get_char_count(self) -> int:
+        """Return current character count of all messages (excluding system prompt)."""
+        return sum(len(json.dumps(msg)) for msg in self._messages)
 
 
 class SensorAgent:
@@ -365,6 +416,10 @@ class SensorAgent:
         self.prompt_builder = CapabilityAwarePromptBuilder(self.capability_manifest)
         self._capabilities_initialized = False
 
+        # Cached system prompt - built once after capabilities are initialized
+        # Use invalidate_prompt_cache() to force rebuild if sensors/tools change
+        self._cached_prompt: Optional[str] = None
+
     async def _log_transcript(self, session_id: str, user_message: str, response: "AgentResponse", tool_calls: list[dict] | None = None):
         """Log conversation turn to JSONL transcript."""
         transcript_dir = Path("data/transcripts")
@@ -392,14 +447,13 @@ class SensorAgent:
         """Initialize capability system from registries.
 
         This method builds the capability manifest from existing sensor and tool
-        registries, initializes reflection memory, and sets up the dynamic prompt
-        builder. It's called lazily on the first run() call.
+        registries and sets up the dynamic prompt builder. It's called lazily
+        on the first run() call.
+
+        Note: reflection_memory.initialize() removed - database not needed.
         """
         if self._capabilities_initialized:
             return
-
-        # Initialize reflection memory (creates database if needed)
-        await self.reflection_memory.initialize()
 
         # Build manifest from registries
         # Get sensor_registry from tool_registry if available
@@ -422,10 +476,32 @@ class SensorAgent:
         from .tools import register_introspect_tool
         register_introspect_tool(self.tool_registry, self.capability_manifest)
 
+        # Build and cache the system prompt (only done once)
+        self._cached_prompt = self.prompt_builder.build()
+
         self._capabilities_initialized = True
         logger.info("Capability system initialized",
                    sensors=len(self.capability_manifest.sensors),
                    tools=len(self.capability_manifest.tools))
+
+    def _get_system_prompt(self) -> str:
+        """Get the cached system prompt, building it if necessary.
+
+        Returns:
+            The system prompt string.
+        """
+        if self._cached_prompt is None:
+            self._cached_prompt = self.prompt_builder.build()
+        return self._cached_prompt
+
+    def invalidate_prompt_cache(self) -> None:
+        """Invalidate the cached system prompt, forcing a rebuild on next use.
+
+        Call this method when sensors or tools change and you need the
+        system prompt to reflect the updated capabilities.
+        """
+        self._cached_prompt = None
+        logger.debug("System prompt cache invalidated")
 
     def _extract_images_from_result(
         self, result: Any, tool_name: str
@@ -499,36 +575,11 @@ class SensorAgent:
         # Initialize capabilities if needed
         await self._initialize_capabilities()
 
-        # 1. Pre-execution feasibility check
-        feasibility = await self.feasibility_assessor.assess(user_message)
+        # NOTE: Feasibility assessment removed to reduce latency.
+        # The agent now processes messages directly without pre-checking feasibility.
 
-        if not feasibility.feasible and feasibility.confidence > 0.8:
-            # High confidence it's impossible - decline gracefully
-            logger.info(f"Declining infeasible request: {feasibility.decline_message[:100] if feasibility.decline_message else 'N/A'}...")
-
-            # Record the decline
-            await self.reflection_memory.record(
-                task=user_message,
-                outcome="declined",
-                reason=f"Missing: {feasibility.missing}"
-            )
-
-            response = AgentResponse(
-                content=feasibility.decline_message or "I'm not able to help with that request.",
-                tool_calls_made=[],
-                iterations=0,
-            )
-            try:
-                session_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                await self._log_transcript(session_id, user_message, response)
-            except Exception as e:
-                logger.warning(f"Failed to log transcript: {e}")
-            return response
-
-        # 2. Use dynamic system prompt
-        # Replace the static system prompt with capability-aware version
-        dynamic_prompt = self.prompt_builder.build()
-        self.memory.system_prompt = dynamic_prompt
+        # Use cached system prompt (built once during initialization)
+        self.memory.system_prompt = self._get_system_prompt()
 
         # Add user message to memory
         self.memory.add({"role": "user", "content": user_message})
@@ -545,9 +596,9 @@ class SensorAgent:
                 # Get current messages and tool schemas
                 messages = self.memory.get_messages()
 
-                # Trim messages if context guard is configured
-                if self.context_guard:
-                    messages = self.context_guard.trim_messages(messages)
+                # NOTE: ContextGuard disabled - letting Cerebras handle context natively
+                # if self.context_guard:
+                #     messages = self.context_guard.trim_messages(messages)
 
                 tools = self.tool_registry.get_schemas()
 
@@ -600,9 +651,11 @@ class SensorAgent:
                         )
                         collected_images.extend(images)
 
-                # Add tool results to memory
+                # Add tool results to memory (strip image data to prevent context bloat)
                 for tc, result in zip(response.tool_calls, tool_results):
-                    tool_message = self.llm_client.format_tool_result(tc.id, result)
+                    # Strip base64 image data before adding to memory
+                    memory_result = _strip_image_data_for_memory(result)
+                    tool_message = self.llm_client.format_tool_result(tc.id, memory_result)
                     self.memory.add(tool_message)
 
                 # Handle orphaned calls by injecting synthetic results
@@ -645,9 +698,9 @@ class SensorAgent:
             # Get final response without tools
             messages = self.memory.get_messages()
 
-            # Trim messages if context guard is configured
-            if self.context_guard:
-                messages = self.context_guard.trim_messages(messages)
+            # NOTE: ContextGuard disabled - letting Cerebras handle context natively
+            # if self.context_guard:
+            #     messages = self.context_guard.trim_messages(messages)
 
             final_response = await self.llm_client.chat(messages, tools=None)
             self.memory.add(
@@ -794,22 +847,11 @@ class SensorAgent:
         # Initialize capabilities if needed
         await self._initialize_capabilities()
 
-        # Pre-execution feasibility check
-        feasibility = await self.feasibility_assessor.assess(user_message)
+        # NOTE: Feasibility assessment removed to reduce latency.
+        # The agent now processes messages directly without pre-checking feasibility.
 
-        if not feasibility.feasible and feasibility.confidence > 0.8:
-            # High confidence it's impossible - decline gracefully
-            await self.reflection_memory.record(
-                task=user_message,
-                outcome="declined",
-                reason=f"Missing: {feasibility.missing}"
-            )
-            yield feasibility.decline_message or "I'm not able to help with that request."
-            return
-
-        # Use dynamic system prompt
-        dynamic_prompt = self.prompt_builder.build()
-        self.memory.system_prompt = dynamic_prompt
+        # Use cached system prompt (built once during initialization)
+        self.memory.system_prompt = self._get_system_prompt()
 
         # Add user message to memory
         self.memory.add({"role": "user", "content": user_message})
@@ -822,9 +864,9 @@ class SensorAgent:
 
                 messages = self.memory.get_messages()
 
-                # Trim messages if context guard is configured
-                if self.context_guard:
-                    messages = self.context_guard.trim_messages(messages)
+                # NOTE: ContextGuard disabled - letting Cerebras handle context natively
+                # if self.context_guard:
+                #     messages = self.context_guard.trim_messages(messages)
 
                 tools = self.tool_registry.get_schemas()
 
@@ -841,7 +883,9 @@ class SensorAgent:
                 tool_results, should_abort = await self._execute_tool_calls(response)
 
                 for tc, result in zip(response.tool_calls, tool_results):
-                    tool_message = self.llm_client.format_tool_result(tc.id, result)
+                    # Strip base64 image data before adding to memory
+                    memory_result = _strip_image_data_for_memory(result)
+                    tool_message = self.llm_client.format_tool_result(tc.id, memory_result)
                     self.memory.add(tool_message)
 
                 # Handle orphaned calls by injecting synthetic results
@@ -863,9 +907,9 @@ class SensorAgent:
             # Max iterations - yield final response
             messages = self.memory.get_messages()
 
-            # Trim messages if context guard is configured
-            if self.context_guard:
-                messages = self.context_guard.trim_messages(messages)
+            # NOTE: ContextGuard disabled - letting Cerebras handle context natively
+            # if self.context_guard:
+            #     messages = self.context_guard.trim_messages(messages)
 
             final_response = await self.llm_client.chat(messages, tools=None)
             self.memory.add(

@@ -21,6 +21,58 @@ except ImportError:  # pragma: no cover
 
 logger = structlog.get_logger()
 
+# Maximum number of data points to return to avoid context window overflow
+MAX_SENSOR_HISTORY_POINTS = 50
+
+
+def downsample_readings(readings: list, max_points: int = MAX_SENSOR_HISTORY_POINTS) -> tuple[list, dict]:
+    """
+    Downsample a list of sensor readings to avoid context window overflow.
+
+    Args:
+        readings: List of reading objects (with to_dict() method) or dicts
+        max_points: Maximum number of points to return
+
+    Returns:
+        Tuple of (downsampled_readings, metadata) where metadata includes
+        original_count, was_downsampled, and sample_interval
+    """
+    if not readings:
+        return [], {"original_count": 0, "was_downsampled": False}
+
+    original_count = len(readings)
+
+    if original_count <= max_points:
+        # Convert to dicts if needed
+        result = [r.to_dict() if hasattr(r, 'to_dict') else r for r in readings]
+        return result, {"original_count": original_count, "was_downsampled": False}
+
+    # Calculate step size for even sampling
+    step = original_count / max_points
+
+    # Sample evenly across the data, always including first and last
+    indices = [0]  # Always include first
+    for i in range(1, max_points - 1):
+        indices.append(int(i * step))
+    indices.append(original_count - 1)  # Always include last
+
+    # Remove duplicates and sort
+    indices = sorted(set(indices))
+
+    sampled = [
+        readings[i].to_dict() if hasattr(readings[i], 'to_dict') else readings[i]
+        for i in indices
+    ]
+
+    return sampled, {
+        "original_count": original_count,
+        "was_downsampled": True,
+        "returned_count": len(sampled),
+        "sample_interval": f"~1 per {int(step)} readings",
+        "note": f"showing last {len(sampled)} of {original_count} readings"
+    }
+
+
 # Module-level workspace instance (set by ToolRegistry)
 _workspace: WorkspaceManager | None = None
 
@@ -381,8 +433,9 @@ CONDITION_THRESHOLDS = {
     },
 }
 
-# For backwards compatibility
-SENSOR_HARDWARE_RECOMMENDATIONS = _sensor_registry.get_all_hardware_recommendations()
+
+# Backwards-compatible, module-level alias expected by some tests/clients.
+SENSOR_HARDWARE_RECOMMENDATIONS = SensorRegistry.DEFAULT_HARDWARE_RECOMMENDATIONS
 
 
 # Type alias for async tool handlers
@@ -412,6 +465,30 @@ class Tool:
 
 class ToolRegistry:
     """Registry for managing tools available to the LLM with dynamic sensor discovery."""
+
+    @staticmethod
+    def _normalize_arguments(arguments: Any) -> dict[str, Any]:
+        """Normalize tool arguments into a clean kwargs dict.
+
+        Some providers occasionally wrap arguments in an empty-string key, e.g.
+        `{"": {...}}` or `{"": {}}`. This breaks `handler(**kwargs)` because `""`
+        is not a valid parameter name. We unwrap/drop that key here.
+        """
+        if arguments is None:
+            return {}
+        if not isinstance(arguments, dict):
+            return {}
+
+        if "" not in arguments:
+            return arguments
+
+        empty_key_value = arguments.get("")
+        if len(arguments) == 1 and isinstance(empty_key_value, dict):
+            return empty_key_value
+
+        cleaned = dict(arguments)
+        cleaned.pop("", None)
+        return cleaned
 
     def __init__(
         self,
@@ -618,10 +695,11 @@ class ToolRegistry:
             logger.error(error_msg)
             raise ValueError(error_msg)
 
-        logger.debug(f"Executing tool: {name} with args: {arguments}")
+        normalized_arguments = self._normalize_arguments(arguments)
+        logger.debug(f"Executing tool: {name} with args: {normalized_arguments}")
 
         try:
-            result = await tool.handler(**arguments)
+            result = await tool.handler(**normalized_arguments)
             logger.debug(f"Tool {name} returned: {result}")
             return result
         except Exception as e:
@@ -698,12 +776,37 @@ class ToolRegistry:
     def _register_default_tools(self) -> None:
         """Register default sensor tools with dynamic handlers."""
 
+        # Helper to check if we're in mock mode (no real hardware connected)
+        def _is_mock_mode() -> bool:
+            if not self.sensor_manager:
+                return True
+            client = getattr(self.sensor_manager, '_client', None)
+            if client is None:
+                return True
+            return type(client).__name__ == 'MockHardwareClient'
+
         # Create handlers that use the injected dependencies
         async def handle_list_sensors() -> dict:
+            # Check if we're in mock mode first
+            if _is_mock_mode():
+                logger.warning("⚠️ NO HARDWARE CONNECTED - cannot list real sensors")
+                return {
+                    "error": "No hardware connected",
+                    "hardware_status": "disconnected",
+                    "message": "Cannot list sensors because no hardware is connected.",
+                    "suggestions": [
+                        "Check if the Arduino/sensor board is plugged in",
+                        "Verify the correct serial port is configured",
+                        "Close any Serial Monitor or other apps using the port",
+                    ],
+                }
+
             if self.sensor_manager:
                 # Try to get comprehensive sensor info
                 if hasattr(self.sensor_manager, 'get_sensor_info'):
-                    return await self.sensor_manager.get_sensor_info()
+                    info = await self.sensor_manager.get_sensor_info()
+                    info["hardware_status"] = "connected"
+                    return info
 
                 # Fallback to list_sensors + status
                 sensors = await self.sensor_manager.list_sensors()
@@ -712,10 +815,33 @@ class ToolRegistry:
                     "sensors": sensors,
                     "status": status,
                     "timestamp": datetime.now().isoformat(),
+                    "hardware_status": "connected",
                 }
-            return await placeholder_list_sensors(self.sensor_registry)
+            return {
+                "error": "No sensor manager configured",
+                "hardware_status": "not_configured",
+            }
 
         async def handle_read_sensors(sensor_types: list[str] | None = None) -> dict:
+            if _is_mock_mode():
+                logger.warning("⚠️ NO HARDWARE CONNECTED - cannot read real sensor data")
+                return {
+                    "error": "No hardware connected",
+                    "hardware_status": "disconnected",
+                    "message": "Cannot read sensor data because no hardware is connected. The sensor board may be unplugged, the serial port may be incorrect, or another application may be using the port.",
+                    "suggestions": [
+                        "Check if the Arduino/sensor board is plugged in",
+                        "Verify the correct serial port is configured",
+                        "Close any Serial Monitor or other apps using the port",
+                        "Try running /status to see connection details",
+                    ],
+                    "alternative_actions": [
+                        "I can fetch weather data from online APIs instead",
+                        "I can fetch air quality data from online APIs",
+                        "I can help with other non-sensor tasks",
+                    ],
+                }
+
             if self.sensor_manager:
                 logger.info("📡 READING FROM HARDWARE SENSORS...")
                 try:
@@ -787,11 +913,17 @@ class ToolRegistry:
                 return {
                     "readings": readings,
                     "timestamp": datetime.now().isoformat(),
+                    "hardware_status": "connected",
                 }
-            logger.warning("⚠️ NO HARDWARE - Using placeholder/mock sensor data")
-            return await placeholder_read_sensors(sensor_types, self.sensor_registry)
+            # This should not be reached due to mock mode check above, but handle defensively
+            logger.warning("⚠️ NO SENSOR MANAGER - returning error state")
+            return {
+                "error": "No sensor manager configured",
+                "hardware_status": "not_configured",
+                "message": "The sensor system is not configured. This is an internal error.",
+            }
 
-        async def handle_get_sensor_history(sensor_type: str, hours: float) -> dict:
+        async def handle_get_sensor_history(sensor_type: str, hours: float, include_stats: bool = False, include_trend: bool = False) -> dict:
             if self.timeseries_store is not None:
                 # Calculate the cutoff time for filtering
                 since = datetime.now() - timedelta(hours=hours)
@@ -801,12 +933,75 @@ class ToolRegistry:
                     sensor_type=sensor_type,
                     since=since,
                 )
-                return {
+
+                # Downsample to avoid context window overflow
+                sampled_readings, sample_meta = downsample_readings(readings)
+
+                result = {
                     "sensor_type": sensor_type,
                     "hours": hours,
-                    "count": len(readings),
-                    "readings": [r.to_dict() for r in readings],
+                    "count": len(sampled_readings),
+                    "readings": sampled_readings,
                 }
+
+                # Add downsampling metadata if data was truncated
+                if sample_meta.get("was_downsampled"):
+                    result["downsampling"] = sample_meta
+
+                # Add statistics if requested
+                if include_stats and readings:
+                    values = []
+                    for r in readings:
+                        r_dict = r.to_dict()
+                        if 'value' in r_dict:
+                            values.append(r_dict['value'])
+                        elif 'x' in r_dict:  # For accelerometer/gyroscope/magnetometer
+                            # Use magnitude for multi-axis sensors
+                            import math
+                            x, y, z = r_dict.get('x', 0), r_dict.get('y', 0), r_dict.get('z', 0)
+                            values.append(math.sqrt(x*x + y*y + z*z))
+                    if values:
+                        result["stats"] = {
+                            "min": min(values),
+                            "max": max(values),
+                            "mean": sum(values) / len(values),
+                            "count": len(values),
+                        }
+
+                # Add trend analysis if requested
+                if include_trend and readings and len(readings) >= 2:
+                    values = []
+                    for r in readings:
+                        r_dict = r.to_dict()
+                        if 'value' in r_dict:
+                            values.append(r_dict['value'])
+                        elif 'x' in r_dict:
+                            import math
+                            x, y, z = r_dict.get('x', 0), r_dict.get('y', 0), r_dict.get('z', 0)
+                            values.append(math.sqrt(x*x + y*y + z*z))
+                    if len(values) >= 2:
+                        # Simple linear trend: compare first half average to second half average
+                        mid = len(values) // 2
+                        first_half_avg = sum(values[:mid]) / mid if mid > 0 else 0
+                        second_half_avg = sum(values[mid:]) / (len(values) - mid) if (len(values) - mid) > 0 else 0
+                        if first_half_avg > 0:
+                            change_pct = ((second_half_avg - first_half_avg) / first_half_avg) * 100
+                        else:
+                            change_pct = 0
+                        if change_pct > 5:
+                            trend_direction = "increasing"
+                        elif change_pct < -5:
+                            trend_direction = "decreasing"
+                        else:
+                            trend_direction = "stable"
+                        result["trend"] = {
+                            "direction": trend_direction,
+                            "change_percent": round(change_pct, 2),
+                            "first_half_avg": round(first_half_avg, 2),
+                            "second_half_avg": round(second_half_avg, 2),
+                        }
+
+                return result
             return {"error": "No timeseries store available"}
 
         async def handle_check_conditions(purpose: str) -> dict:
@@ -847,12 +1042,17 @@ class ToolRegistry:
                     readings = await self.timeseries_store.get_readings(
                         sensor_type=sensor_type, since=since
                     )
-                    return {
+                    # Downsample to avoid context window overflow
+                    sampled_readings, sample_meta = downsample_readings(readings)
+                    result = {
                         "sensor_type": sensor_type,
                         "hours": hours,
-                        "count": len(readings),
-                        "readings": [r.to_dict() for r in readings],
+                        "count": len(sampled_readings),
+                        "readings": sampled_readings,
                     }
+                    if sample_meta.get("was_downsampled"):
+                        result["downsampling"] = sample_meta
+                    return result
                 return await placeholder_get_sensor_history(sensor_type, hours)
 
             async def async_list_sensors() -> dict:
@@ -977,10 +1177,30 @@ class ToolRegistry:
                         "message": f"No {sensor_type} readings found in the last {hours} hours",
                     }
 
+                # Format readings, then downsample to avoid context window overflow
                 formatted_readings = [
                     {"timestamp": r.timestamp.isoformat(), "value": r.value, "unit": r.unit}
                     for r in readings
                 ]
+
+                # Downsample if too many points
+                if len(formatted_readings) > MAX_SENSOR_HISTORY_POINTS:
+                    original_count = len(formatted_readings)
+                    step = original_count / MAX_SENSOR_HISTORY_POINTS
+                    indices = [0]  # Always include first
+                    for i in range(1, MAX_SENSOR_HISTORY_POINTS - 1):
+                        indices.append(int(i * step))
+                    indices.append(original_count - 1)  # Always include last
+                    indices = sorted(set(indices))
+                    formatted_readings = [formatted_readings[i] for i in indices]
+                    downsampling_info = {
+                        "original_count": original_count,
+                        "was_downsampled": True,
+                        "returned_count": len(formatted_readings),
+                        "sample_interval": f"~1 per {int(step)} readings"
+                    }
+                else:
+                    downsampling_info = None
 
                 response = {
                     "sensor_type": sensor_type,
@@ -988,6 +1208,9 @@ class ToolRegistry:
                     "count": len(formatted_readings),
                     "readings": formatted_readings,
                 }
+
+                if downsampling_info:
+                    response["downsampling"] = downsampling_info
 
                 if include_stats:
                     stats = await self.timeseries_store.get_stats(sensor_type, hours)
@@ -1048,6 +1271,16 @@ class ToolRegistry:
                             "minimum": 0.1,
                             "maximum": 168,  # 1 week max
                         },
+                        "include_stats": {
+                            "type": "boolean",
+                            "description": "If true, include statistics (min, max, mean) in the response.",
+                            "default": False,
+                        },
+                        "include_trend": {
+                            "type": "boolean",
+                            "description": "If true, include trend analysis (increasing/decreasing/stable) in the response.",
+                            "default": False,
+                        },
                     },
                     "required": ["sensor_type", "hours"],
                 },
@@ -1093,9 +1326,11 @@ class ToolRegistry:
             ),
             Tool(
                 name="run_code",
-                description="""*** NO IMPORTS ALLOWED - plt, np, pd ARE ALREADY AVAILABLE ***
+                description="""*** NOTE: For visualizations (charts, graphs, trends), use create_visual instead - it produces better results automatically. ***
 
-Execute Python code in a sandboxed environment for data analysis and visualization.
+*** NO IMPORTS ALLOWED - plt, np, pd ARE ALREADY AVAILABLE ***
+
+Execute Python code in a sandboxed environment for data analysis and calculations (NOT for visualizations - use create_visual for those).
 
 ================ CRITICAL: USE ACTUAL SENSOR VALUES ================
 You MUST use the EXACT values returned from read_sensors, NOT placeholder/made-up values!
@@ -1223,7 +1458,7 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
             # Generic data fetching tool
             Tool(
                 name="fetch_url",
-                description="Fetch data from any URL (like curl/wget). Use AFTER discovering APIs with discover_apis or get_iot_apis. Gets JSON/CSV/text data that you can then process with run_code for visualization.",
+                description="Fetch data from any URL (like curl/wget). Use AFTER discovering APIs with discover_apis or get_iot_apis. Gets JSON/CSV/text data that you can then visualize with create_visual.",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1381,7 +1616,8 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
                 name="write_state",
                 description=(
                     "Write a file to workspace. SCHEDULING: Write to 'behaviors/name.md' with YAML frontmatter to schedule recurring tasks. "
-                    "Format: ---\\nschedule: every 1 hour\\nuser_id: <telegram_id>\\ntimezone: UTC\\ndescription: What it does\\n---\\n<prompt for agent to execute>. "
+                    "Format: ---\\nschedule: every 1 hour\\nuser_id: <user_id>\\ntimezone: UTC\\ndescription: What it does\\n---\\n<prompt for agent to execute>. "
+                    "Use '<user_id>' as placeholder - it will be auto-replaced with the actual user ID. "
                     "Schedules: 'every X minutes/hours', 'every day at HH:MM', 'every monday at 9am'. The prompt runs automatically and results sent to user."
                 ),
                 parameters={
@@ -1528,6 +1764,133 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
                     "required": ["name", "value"],
                 },
             ),
+            # =================================================================
+            # Visualization Middleware Tool
+            # =================================================================
+            Tool(
+                name="create_visual",
+                description="""*** USE THIS TOOL for ALL visualization requests (charts, trends, graphs, dashboards) - MANDATORY ***
+
+Create beautiful Apple Watch Health-style visualizations. YOU specify WHAT to show, the middleware handles HOW to render it beautifully.
+
+IMPORTANT: Use EXACT values from read_sensors! If read_sensors returned temperature=30.76, use value=30.76, NOT a rounded value.
+
+NEVER use run_code for visualizations - always use this tool instead.
+
+Component types:
+- gauge: Circular ring gauge (best for single metrics with min/max range)
+- metric: Simple value display card
+- sparkline: Mini trend line from historical values
+- bar: Bar chart for comparing multiple values
+- status: Status indicator (good/caution/bad)
+- card: Information card with title/content
+
+Example - Environment dashboard:
+{
+  "components": [
+    {"type": "gauge", "value": 30.76, "label": "Temperature", "unit": "°C", "min": 0, "max": 50, "sensor_type": "temperature"},
+    {"type": "gauge", "value": 65.2, "label": "Humidity", "unit": "%", "min": 0, "max": 100, "sensor_type": "humidity"},
+    {"type": "metric", "value": 1013, "label": "Pressure", "unit": "hPa"},
+    {"type": "sparkline", "values": [28, 29, 30, 29.5, 30.76], "label": "Temp Trend", "sensor_type": "temperature"}
+  ],
+  "layout": "grid",
+  "title": "Environment Summary"
+}
+
+Example - Comparison bar chart:
+{
+  "components": [
+    {"type": "bar", "values": [{"label": "Indoor", "value": 30.76}, {"label": "Outdoor", "value": 18.2}]}
+  ],
+  "title": "Temperature Comparison"
+}
+
+The sensor_type field auto-applies correct colors and thresholds (temperature=red ring, humidity=blue ring, etc.).""",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "components": {
+                            "type": "array",
+                            "description": "List of visualization components to render",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": {
+                                        "type": "string",
+                                        "enum": ["gauge", "metric", "sparkline", "bar", "status", "card"],
+                                        "description": "Component type",
+                                    },
+                                    "value": {
+                                        "type": "number",
+                                        "description": "Current value (for gauge, metric)",
+                                    },
+                                    "values": {
+                                        "type": "array",
+                                        "description": "Array of values (for sparkline) or {label, value} objects (for bar)",
+                                    },
+                                    "label": {
+                                        "type": "string",
+                                        "description": "Display label",
+                                    },
+                                    "unit": {
+                                        "type": "string",
+                                        "description": "Unit string (e.g., '°C', '%', 'hPa')",
+                                    },
+                                    "min": {
+                                        "type": "number",
+                                        "description": "Minimum value for gauge scale",
+                                    },
+                                    "max": {
+                                        "type": "number",
+                                        "description": "Maximum value for gauge scale",
+                                    },
+                                    "sensor_type": {
+                                        "type": "string",
+                                        "description": "Sensor type for auto-coloring (temperature, humidity, pressure, etc.)",
+                                    },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["good", "caution", "bad", "normal"],
+                                        "description": "Force a status for coloring",
+                                    },
+                                    "color": {
+                                        "type": "string",
+                                        "description": "Override color (hex code)",
+                                    },
+                                    "title": {
+                                        "type": "string",
+                                        "description": "Title for card component",
+                                    },
+                                    "content": {
+                                        "type": "string",
+                                        "description": "Content for card component",
+                                    },
+                                    "message": {
+                                        "type": "string",
+                                        "description": "Message for status component",
+                                    },
+                                },
+                                "required": ["type"],
+                            },
+                        },
+                        "layout": {
+                            "type": "string",
+                            "enum": ["grid", "row", "column", "dashboard"],
+                            "description": "Layout mode: grid (auto), row (horizontal), column (vertical), dashboard (optimized)",
+                            "default": "grid",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional title for the visualization",
+                        },
+                        "subtitle": {
+                            "type": "string",
+                            "description": "Optional subtitle",
+                        },
+                    },
+                    "required": ["components"],
+                },
+            ),
         ]
 
         # User memory handler
@@ -1557,10 +1920,30 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
             return {"path": path, "content": content}
 
         async def handle_write_state(path: str, content: str) -> dict:
-            """Write a file to the workspace."""
+            """Write a file to the workspace.
+
+            For behavior files (behaviors/*.md), automatically injects the current
+            user_id if the LLM uses a placeholder like <user_id>.
+            """
             workspace = self.workspace or get_workspace()
             if workspace is None:
                 return {"error": "Workspace not initialized"}
+
+            # For behavior files, auto-inject the current user_id if placeholder is used
+            if path.startswith("behaviors/") and path.endswith(".md"):
+                from iot_agent.bot.handlers import current_user_id
+                try:
+                    user_id = current_user_id.get()
+                    # Replace common placeholder patterns with actual user_id
+                    content = content.replace("<user_id>", str(user_id))
+                    content = content.replace("user_id: <telegram_id>", f"user_id: {user_id}")
+                    content = content.replace("<telegram_id>", str(user_id))
+                except LookupError:
+                    # No user context available - behavior file may fail to parse later
+                    logger.warning(
+                        "Writing behavior file without user context - user_id placeholder not replaced",
+                        path=path,
+                    )
 
             success = await workspace.write(path, content)
             if not success:
@@ -1651,6 +2034,7 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
             from iot_agent.bot.handlers import current_user_id
             from iot_agent.bot.registry import send_message as bot_send_message
             import base64
+            import html
 
             try:
                 user_id = current_user_id.get()
@@ -1667,7 +2051,8 @@ RIGHT: code="temp=30.76; plt.plot([temp]); plt.show()"  # Use the EXACT literal 
                     except Exception as e:
                         logger.warning("Failed to decode image", error=str(e))
 
-            success = await bot_send_message(user_id, text, images=image_bytes)
+            safe_text = html.escape(text)
+            success = await bot_send_message(user_id, safe_text, images=image_bytes)
 
             if not success:
                 return {"error": "Failed to send message"}
@@ -1783,6 +2168,90 @@ description: {description}
                 include_raw=include_raw,
             )
 
+        # =================================================================
+        # Output/Actuator Control Handlers
+        # =================================================================
+        async def handle_list_outputs() -> dict:
+            """List available controllable outputs."""
+            if self.arduino_commander is None:
+                return {
+                    "outputs": [],
+                    "message": "No hardware controller connected. Outputs require Arduino connection.",
+                }
+            try:
+                result = await self.arduino_commander.list_outputs()
+                return result
+            except Exception as e:
+                logger.warning("Failed to list outputs", error=str(e))
+                return {"outputs": [], "error": str(e)}
+
+        async def handle_set_output(name: str, value: str) -> dict:
+            """Set an output to a specific state."""
+            if self.arduino_commander is None:
+                return {
+                    "error": "No hardware controller connected",
+                    "hint": "Output control requires Arduino connection",
+                }
+            try:
+                result = await self.arduino_commander.set_output(name, value)
+                logger.info(f"🔌 OUTPUT SET: {name} = {value}")
+                return {
+                    "success": True,
+                    "name": name,
+                    "state": value,
+                    "timestamp": datetime.now().isoformat(),
+                    **result,
+                }
+            except ValueError as e:
+                return {"error": str(e), "name": name, "attempted_value": value}
+            except Exception as e:
+                logger.error("Failed to set output", name=name, value=value, error=str(e))
+                return {"error": str(e), "name": name}
+
+        # =================================================================
+        # Visualization Middleware Handler
+        # =================================================================
+        async def handle_create_visual(
+            components: list[dict],
+            layout: str = "grid",
+            title: str = None,
+            subtitle: str = None,
+        ) -> dict:
+            """Create an Apple Watch Health-style visualization."""
+            from iot_agent.visualization.renderer import create_visual as render_visual
+            try:
+                result = await render_visual(
+                    components=components,
+                    layout=layout,
+                    title=title,
+                    subtitle=subtitle,
+                )
+                if result.get("success"):
+                    logger.info(
+                        "🎨 VISUAL CREATED",
+                        components=len(components),
+                        layout=layout,
+                        has_title=bool(title),
+                    )
+                    # Transform result to match expected image format for Telegram sending
+                    # The image handler expects an "images" array with items containing "data" field
+                    image_base64 = result.get("image")
+                    if image_base64:
+                        result["images"] = [{
+                            "data": image_base64,
+                            "format": result.get("format", "png"),
+                            "figure_num": 1,
+                        }]
+                        logger.info(
+                            "[IMAGE DEBUG] create_visual transformed to images array",
+                            num_images=1,
+                            data_length=len(image_base64),
+                        )
+                return result
+            except Exception as e:
+                logger.error("Failed to create visual", error=str(e))
+                return {"success": False, "error": str(e)}
+
         # Register tools with handlers
         handler_map = {
             "list_sensors": handle_list_sensors,
@@ -1812,6 +2281,11 @@ description: {description}
             # Scheduling tools (high-level wrappers)
             "schedule_task": handle_schedule_task,
             "cancel_schedule": handle_cancel_schedule,
+            # Output/actuator control
+            "list_outputs": handle_list_outputs,
+            "set_output": handle_set_output,
+            # Visualization middleware
+            "create_visual": handle_create_visual,
         }
 
         for tool in tools:
@@ -1861,6 +2335,16 @@ def _create_sensor_tools_list() -> list[Tool]:
                         "description": "Number of hours of history to retrieve. Must be positive.",
                         "minimum": 0.1,
                         "maximum": 168,
+                    },
+                    "include_stats": {
+                        "type": "boolean",
+                        "description": "If true, include statistics (min, max, mean) in the response.",
+                        "default": False,
+                    },
+                    "include_trend": {
+                        "type": "boolean",
+                        "description": "If true, include trend analysis (increasing/decreasing/stable) in the response.",
+                        "default": False,
                     },
                 },
                 "required": ["sensor_type", "hours"],
@@ -2136,9 +2620,9 @@ async def dynamic_check_conditions_for(
 
     This function dynamically handles any sensor type that has thresholds defined
     in CONDITION_THRESHOLDS for the given purpose.
-    """
-    import random
 
+    When hardware is not connected, returns an error state rather than simulated data.
+    """
     thresholds = CONDITION_THRESHOLDS.get(purpose)
     if not thresholds:
         return {
@@ -2148,22 +2632,53 @@ async def dynamic_check_conditions_for(
 
     registry = sensor_registry or get_sensor_registry()
 
-    # Get current sensor readings
+    # Check if hardware is connected - return error if not
+    if not sensor_manager:
+        required_sensors = thresholds.get('required_sensors', [])
+        recommended_sensors = thresholds.get('recommended_sensors', [])
+        all_sensors = list(set(required_sensors + recommended_sensors))
+
+        return {
+            "error": "Hardware not connected",
+            "status": "disconnected",
+            "purpose": purpose,
+            "purpose_name": thresholds.get("name", purpose),
+            "timestamp": datetime.now().isoformat(),
+            "message": f"Cannot check conditions for '{purpose}' - hardware is not connected",
+            "required_sensors": required_sensors,
+            "recommended_sensors": recommended_sensors,
+            "hint": "Connect your Arduino or IoT device to check environmental conditions.",
+            "hardware_advice": {
+                sensor_type: registry.get_hardware_recommendation(sensor_type)
+                for sensor_type in all_sensors
+                if registry.get_hardware_recommendation(sensor_type)
+            },
+        }
+
+    # Get current sensor readings from hardware
     sensor_readings = {}
-    if sensor_manager:
-        try:
-            data = await sensor_manager.read_sensors()
-            if hasattr(data, 'to_dict'):
-                sensor_readings = data.to_dict(include_raw=False)
-            else:
-                # Fallback for legacy format - must match SensorData fields
-                for attr in ['temperature', 'humidity', 'pressure', 'light', 'proximity',
-                            'accelerometer', 'gyroscope', 'magnetometer', 'audio_level']:
-                    val = getattr(data, attr, None)
-                    if val is not None:
-                        sensor_readings[attr] = val
-        except Exception as e:
-            logger.warning(f"Failed to read sensors: {e}")
+    try:
+        data = await sensor_manager.read_sensors()
+        if hasattr(data, 'to_dict'):
+            sensor_readings = data.to_dict(include_raw=False)
+        else:
+            # Fallback for legacy format - must match SensorData fields
+            for attr in ['temperature', 'humidity', 'pressure', 'light', 'proximity',
+                        'accelerometer', 'gyroscope', 'magnetometer', 'audio_level']:
+                val = getattr(data, attr, None)
+                if val is not None:
+                    sensor_readings[attr] = val
+    except Exception as e:
+        logger.warning(f"Failed to read sensors: {e}")
+        return {
+            "error": "Failed to read sensors",
+            "status": "error",
+            "purpose": purpose,
+            "purpose_name": thresholds.get("name", purpose),
+            "timestamp": datetime.now().isoformat(),
+            "message": f"Cannot check conditions for '{purpose}' - sensor read failed: {e}",
+            "hint": "Hardware may be disconnected or unresponsive. Check serial/BLE connection.",
+        }
 
     assessments = []
     overall_status = "optimal"
@@ -2194,21 +2709,29 @@ async def dynamic_check_conditions_for(
         reading = sensor_readings.get(sensor_type)
 
         if reading is None:
-            # Sensor not available - simulate for demo or report missing
-            if sensor_type in thresholds.get('required_sensors', []):
-                missing_sensors.append({
-                    "sensor": sensor_type,
-                    "required": True,
-                    "advice": registry.get_hardware_recommendation(sensor_type),
-                })
-                # Generate simulated value for demo
-                ideal = threshold.get('ideal', (threshold['min'] + threshold['max']) / 2)
-                reading = ideal + random.uniform(-margin, margin)
-                simulated = True
-            else:
-                continue
-        else:
-            simulated = False
+            # Sensor not available - report as missing (do NOT simulate values)
+            is_required = sensor_type in thresholds.get('required_sensors', [])
+            missing_sensors.append({
+                "sensor": sensor_type,
+                "required": is_required,
+                "status": "unavailable",
+                "reason": "sensor not connected or not reporting data",
+                "advice": registry.get_hardware_recommendation(sensor_type),
+            })
+            # Add to assessments as unavailable (no simulated value)
+            assessments.append({
+                "sensor": sensor_type,
+                "value": None,
+                "unit": threshold.get('unit', 'unknown'),
+                "status": "unavailable",
+                "error": "No reading available - sensor not connected",
+                "thresholds": {
+                    "min": threshold['min'],
+                    "max": threshold['max'],
+                    "ideal": threshold.get('ideal'),
+                },
+            })
+            continue
 
         # Handle vector values (like accelerometer)
         if isinstance(reading, dict):
@@ -2229,9 +2752,6 @@ async def dynamic_check_conditions_for(
                 "ideal": threshold.get('ideal'),
             },
         }
-
-        if simulated:
-            assessment["note"] = "simulated (sensor not connected)"
 
         assessments.append(assessment)
 
@@ -2283,42 +2803,33 @@ async def placeholder_read_sensors(
     sensor_types: list[str] | None = None,
     sensor_registry: SensorRegistry = None,
 ) -> dict[str, Any]:
-    """Placeholder handler for reading sensors - returns enriched responses."""
-    import random
+    """
+    Placeholder handler for reading sensors when hardware is not connected.
 
+    Returns an error state indicating no hardware is connected, rather than
+    returning mock/simulated data which could be misleading.
+    """
     registry = sensor_registry or get_sensor_registry()
     timestamp = datetime.now().isoformat()
 
-    # Simulate some sensors as available
-    available_sensors = ["temperature", "accelerometer", "gyroscope", "magnetometer", "audio_level"]
+    # Get known sensor types for reference
     all_sensor_types = registry.get_sensor_types()
-
-    types_to_read = sensor_types if sensor_types else all_sensor_types
-    readings = []
-    missing_sensors = []
-
-    for sensor_type in types_to_read:
-        if sensor_type not in available_sensors:
-            missing_sensors.append(sensor_type)
-            continue
-
-        sensor_info = registry.get_sensor_info(sensor_type)
-        if not sensor_info:
-            continue
-
-        reading = _generate_mock_reading(sensor_type, sensor_info, timestamp)
-        if reading:
-            readings.append(reading)
+    types_requested = sensor_types if sensor_types else all_sensor_types
 
     return {
+        "error": "Hardware not connected",
+        "status": "disconnected",
         "timestamp": timestamp,
-        "readings": readings,
-        "available_sensors": available_sensors,
-        "missing_sensors": missing_sensors,
-        "summary": {
-            "sensors_requested": len(types_to_read),
-            "sensors_read": len(readings),
-            "sensors_missing": len(missing_sensors),
+        "readings": {},
+        "message": "No sensor readings available - hardware is not connected",
+        "hint": "Connect your Arduino or IoT device to read actual sensor data. "
+                "Check serial port connection or BLE pairing.",
+        "sensors_requested": types_requested,
+        "available_sensor_types": all_sensor_types,
+        "advice": {
+            "serial": "Verify the correct port, baudrate (115200), and that no other app (Serial Monitor) is holding the port.",
+            "ble": "Confirm the device is powered, in range, and BLE is enabled on this machine.",
+            "upgrade_option": "Consider Arduino Nano 33 BLE Sense Rev2 which includes many sensors built-in!",
         },
     }
 
@@ -2412,77 +2923,53 @@ def _generate_mock_reading(sensor_type: str, sensor_info: dict, timestamp: str) 
 
 
 async def placeholder_get_sensor_history(
-    sensor_type: str, hours: float
+    sensor_type: str, hours: float, include_stats: bool = False, include_trend: bool = False
 ) -> dict[str, Any]:
-    """Placeholder handler for sensor history."""
-    import random
-    from datetime import timedelta
+    """
+    Placeholder handler for sensor history when hardware is not connected.
 
-    readings = []
-    num_readings = min(int(hours * 6), 100)
-
-    now = datetime.now()
-    interval = timedelta(hours=hours) / num_readings
-
-    for i in range(num_readings):
-        timestamp = now - (interval * (num_readings - i))
-
-        if sensor_type == "temperature":
-            value = {"value": round(20.0 + random.uniform(-3, 5), 2), "unit": "celsius"}
-        elif sensor_type == "humidity":
-            value = {"value": round(50.0 + random.uniform(-10, 15), 2), "unit": "percent"}
-        elif sensor_type == "audio_level":
-            value = {"value": round(35.0 + random.uniform(-15, 25), 2), "unit": "dB"}
-        elif sensor_type == "accelerometer":
-            value = {
-                "x": round(random.uniform(-0.3, 0.3), 4),
-                "y": round(random.uniform(-0.3, 0.3), 4),
-                "z": round(9.8 + random.uniform(-0.1, 0.1), 4),
-                "unit": "m/s^2",
-            }
-        elif sensor_type == "gyroscope":
-            value = {
-                "x": round(random.uniform(-3, 3), 4),
-                "y": round(random.uniform(-3, 3), 4),
-                "z": round(random.uniform(-3, 3), 4),
-                "unit": "deg/s",
-            }
-        elif sensor_type == "magnetometer":
-            value = {
-                "x": round(20.0 + random.uniform(-2, 2), 4),
-                "y": round(5.0 + random.uniform(-2, 2), 4),
-                "z": round(45.0 + random.uniform(-2, 2), 4),
-                "unit": "uT",
-            }
-        else:
-            value = {"value": round(random.uniform(0, 100), 2), "unit": "unknown"}
-
-        readings.append({"timestamp": timestamp.isoformat(), **value})
+    Returns an error state indicating no hardware is connected and no
+    historical data is available, rather than returning mock data.
+    """
+    timestamp = datetime.now().isoformat()
 
     return {
+        "error": "Hardware not connected",
+        "status": "disconnected",
+        "timestamp": timestamp,
         "sensor_type": sensor_type,
         "hours": hours,
-        "reading_count": len(readings),
-        "readings": readings,
+        "reading_count": 0,
+        "readings": [],
+        "message": f"No historical data available for {sensor_type} - hardware is not connected",
+        "hint": "Connect your Arduino or IoT device to collect and query sensor history. "
+                "Historical data is only available when hardware has been collecting readings.",
+        "advice": {
+            "serial": "Verify the correct port, baudrate (115200), and that no other app (Serial Monitor) is holding the port.",
+            "ble": "Confirm the device is powered, in range, and BLE is enabled on this machine.",
+        },
     }
 
 
 async def placeholder_list_sensors(
     sensor_registry: SensorRegistry = None,
 ) -> dict[str, Any]:
-    """Placeholder handler for listing sensors - returns simulated data."""
+    """
+    Placeholder handler for listing sensors when hardware is not connected.
+
+    Returns an error state indicating no hardware is connected and lists
+    the known sensor types that would be available with hardware.
+    """
     registry = sensor_registry or get_sensor_registry()
+    timestamp = datetime.now().isoformat()
 
-    # Simulate available sensors
-    available = ["temperature", "accelerometer", "gyroscope", "magnetometer", "audio_level"]
-
+    # Build list of known sensor types (all unavailable since no hardware)
     sensors = []
     for sensor_type, info in registry.get_all_sensors().items():
-        is_available = sensor_type in available
-
         sensor_info = {
             "type": sensor_type,
-            "available": is_available,
+            "available": False,
+            "reason": "hardware not connected",
             "capabilities": {
                 "description": info.get("description", ""),
                 "range": info.get("range"),
@@ -2490,22 +2977,31 @@ async def placeholder_list_sensors(
             },
         }
 
-        if not is_available:
-            hw_rec = registry.get_hardware_recommendation(sensor_type)
-            if hw_rec:
-                sensor_info["advice"] = {
-                    "recommendation": hw_rec.get("recommendation", ""),
-                    "upgrade_option": "Consider Arduino Nano 33 BLE Sense Rev2 which includes many sensors built-in!",
-                }
+        # Add hardware recommendation for each sensor type
+        hw_rec = registry.get_hardware_recommendation(sensor_type)
+        if hw_rec:
+            sensor_info["advice"] = {
+                "sensors": hw_rec.get("sensors", []),
+                "recommendation": hw_rec.get("recommendation", ""),
+            }
 
         sensors.append(sensor_info)
 
     return {
+        "error": "Hardware not connected",
+        "status": "disconnected",
+        "timestamp": timestamp,
+        "message": "No sensors available - hardware is not connected",
         "sensors": sensors,
-        "total_count": len(sensors),
-        "available_count": len(available),
-        "missing_count": len(sensors) - len(available),
-        "upgrade_advice": "Consider Arduino Nano 33 BLE Sense Rev2 which includes temperature, humidity, accelerometer, gyroscope, magnetometer, and microphone built-in!",
+        "total_known_types": len(sensors),
+        "available_count": 0,
+        "hint": "Connect your Arduino or IoT device to access sensors. "
+                "Check serial port connection or BLE pairing.",
+        "advice": {
+            "serial": "Verify the correct port, baudrate (115200), and that no other app (Serial Monitor) is holding the port.",
+            "ble": "Confirm the device is powered, in range, and BLE is enabled on this machine.",
+            "upgrade_option": "Consider Arduino Nano 33 BLE Sense Rev2 which includes temperature, humidity, accelerometer, gyroscope, magnetometer, and microphone built-in!",
+        },
     }
 
 
@@ -2615,14 +3111,11 @@ def create_introspect_tool(manifest: Any = None) -> Tool:
         elif aspect == "apis":
             return {"available": m.get_available_apis()}
         elif aspect == "limitations":
+            # Only report what hardware is missing - no artificial limits
+            # The LLM understands it can only use available tools
             return {
                 "unavailable_sensors": m.get_unavailable_sensors(),
-                "fundamental": [
-                    "medical diagnosis",
-                    "legal advice",
-                    "financial advice",
-                    "physical actions"
-                ]
+                "note": "You can do anything your available tools allow"
             }
         else:  # "all"
             # Dynamically derive can_do and cannot_do from actual capabilities
@@ -2676,18 +3169,13 @@ def create_introspect_tool(manifest: Any = None) -> Tool:
         return can_do
 
     def _derive_cannot_do_list(m) -> list[str]:
-        """Derive what the agent cannot do based on missing capabilities."""
-        cannot_do = [
-            "medical advice",
-            "legal advice",
-            "financial advice",
-            "access private/personal data"
-        ]
+        """Derive what's not available based on missing hardware only."""
+        cannot_do = []
 
-        # Add unavailable sensors
+        # Only list missing hardware - no artificial limits
         unavailable = m.get_unavailable_sensors()
         if unavailable:
-            cannot_do.append(f"read missing sensors: {', '.join(unavailable[:5])}")
+            cannot_do.append(f"read sensors not connected: {', '.join(unavailable[:5])}")
 
         return cannot_do
 

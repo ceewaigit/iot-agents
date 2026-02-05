@@ -17,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import html
 from typing import TYPE_CHECKING
 
 import structlog
@@ -113,12 +114,23 @@ async def send_message(
         return False
 
     try:
-        # Send the text message with HTML parse mode
-        await bot.send_message(
-            chat_id=user_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
-        )
+        # Send the text message with HTML parse mode, with fallback escaping
+        try:
+            await bot.send_message(
+                chat_id=user_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as e:
+            # If Telegram rejects entities, retry with escaped text
+            if "can't parse entities" in str(e).lower():
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=html.escape(text),
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                raise
         logger.debug(
             "Sent proactive message",
             user_id=user_id,
@@ -191,12 +203,23 @@ async def send_photo(
         if isinstance(photo, bytes):
             photo = BufferedInputFile(photo, filename="image.png")
 
-        await bot.send_photo(
-            chat_id=user_id,
-            photo=photo,
-            caption=caption,
-            parse_mode=ParseMode.HTML if caption else None,
-        )
+        try:
+            await bot.send_photo(
+                chat_id=user_id,
+                photo=photo,
+                caption=caption,
+                parse_mode=ParseMode.HTML if caption else None,
+            )
+        except Exception as e:
+            if caption and "can't parse entities" in str(e).lower():
+                await bot.send_photo(
+                    chat_id=user_id,
+                    photo=photo,
+                    caption=html.escape(caption),
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                raise
         logger.debug(
             "Sent proactive photo",
             user_id=user_id,
@@ -245,12 +268,23 @@ async def send_document(
         if isinstance(document, bytes):
             document = BufferedInputFile(document, filename=filename)
 
-        await bot.send_document(
-            chat_id=user_id,
-            document=document,
-            caption=caption,
-            parse_mode=ParseMode.HTML if caption else None,
-        )
+        try:
+            await bot.send_document(
+                chat_id=user_id,
+                document=document,
+                caption=caption,
+                parse_mode=ParseMode.HTML if caption else None,
+            )
+        except Exception as e:
+            if caption and "can't parse entities" in str(e).lower():
+                await bot.send_document(
+                    chat_id=user_id,
+                    document=document,
+                    caption=html.escape(caption),
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                raise
         logger.debug(
             "Sent proactive document",
             user_id=user_id,

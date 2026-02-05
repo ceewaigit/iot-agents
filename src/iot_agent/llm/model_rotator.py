@@ -10,10 +10,8 @@ from typing import Iterator
 
 # Available Cerebras models in order of preference
 CEREBRAS_MODELS = [
-    "llama-3.3-70b",           # High quality, good balance
-    "qwen-3-32b",               # Good balance
-    "llama3.1-8b",              # Faster, lower cost
     "gpt-oss-120b",             # Large model
+    "qwen-3-32b",               # Good balance
     "zai-glm-4.7",              # Alternative
 ]
 

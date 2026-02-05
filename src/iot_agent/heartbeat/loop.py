@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -350,9 +351,10 @@ class HeartbeatLoop:
 
                 # Send the result to the user
                 if response.content:
+                    safe_content = html.escape(response.content)
                     success = await self.bot_registry.send_message(
                         behavior.user_id,
-                        response.content,
+                        safe_content,
                     )
 
                     if not success:

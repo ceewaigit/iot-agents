@@ -153,6 +153,32 @@ unsigned long deviceStartTime = 0;
 // Configurable sensor update interval (can be changed via CMD:CONFIG)
 unsigned long configuredUpdateInterval = SENSOR_UPDATE_INTERVAL;
 
+// ============================================================================
+// Output Control Configuration
+// ============================================================================
+
+// Output pin definitions
+// Nano 33 BLE Sense has: LED_BUILTIN, LEDR, LEDG, LEDB (active LOW for RGB)
+// Define additional GPIO pins as needed
+const int OUTPUT_LED = LED_BUILTIN;
+const int OUTPUT_LED_R = LEDR;      // Red LED (active LOW)
+const int OUTPUT_LED_G = LEDG;      // Green LED (active LOW)
+const int OUTPUT_LED_B = LEDB;      // Blue LED (active LOW)
+
+// Define any additional output pins you want to control
+// Example: const int OUTPUT_RELAY1 = 2;  // D2 pin
+// Example: const int OUTPUT_RELAY2 = 3;  // D3 pin
+
+// Output states (true = ON, false = OFF)
+bool outputLedState = false;
+bool outputLedRState = false;
+bool outputLedGState = false;
+bool outputLedBState = false;
+// Add more states for additional outputs
+
+// PWM values for dimmable outputs (0-255)
+int outputLedPwm = 0;
+
 // Scheduled sensor reading intervals (0 = disabled)
 unsigned long scheduledIntervals[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};  // temp, humid, pressure, light, prox, accel, gyro, mag, audio
 unsigned long lastScheduledReads[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -943,6 +969,131 @@ void processScheduledReadings() {
     }
 }
 
+// ============================================================================
+// Output Control Command Handlers
+// ============================================================================
+
+/**
+ * Handle CMD:LIST_OUTPUTS - List available controllable outputs
+ * Response: RSP:LIST_OUTPUTS:OK:<json_list>
+ */
+void handleCmdListOutputs() {
+    Serial.print("RSP:LIST_OUTPUTS:OK:{\"outputs\":[");
+
+    // Built-in LED
+    Serial.print("{\"name\":\"led\",\"type\":\"binary\",\"state\":\"");
+    Serial.print(outputLedState ? "on" : "off");
+    Serial.print("\"}");
+
+    // RGB LED components
+    Serial.print(",{\"name\":\"led_r\",\"type\":\"binary\",\"state\":\"");
+    Serial.print(outputLedRState ? "on" : "off");
+    Serial.print("\"}");
+
+    Serial.print(",{\"name\":\"led_g\",\"type\":\"binary\",\"state\":\"");
+    Serial.print(outputLedGState ? "on" : "off");
+    Serial.print("\"}");
+
+    Serial.print(",{\"name\":\"led_b\",\"type\":\"binary\",\"state\":\"");
+    Serial.print(outputLedBState ? "on" : "off");
+    Serial.print("\"}");
+
+    Serial.println("]}");
+}
+
+/**
+ * Handle CMD:SET:<output>:<value> - Set output state
+ * Response: RSP:SET:OK:<output>=<state> or RSP:SET:ERROR:<message>
+ */
+void handleCmdSet(const char* output, const char* value) {
+    String outLower = String(output);
+    outLower.toLowerCase();
+    String valLower = String(value);
+    valLower.toLowerCase();
+
+    // Determine the target state
+    bool stateOn = (valLower == "on" || valLower == "1" || valLower == "true" || valLower == "high");
+    bool stateOff = (valLower == "off" || valLower == "0" || valLower == "false" || valLower == "low");
+
+    if (!stateOn && !stateOff) {
+        // Check for PWM value (0-255)
+        int pwmVal = valLower.toInt();
+        if (pwmVal > 0 || valLower == "0") {
+            if (outLower == "led") {
+                analogWrite(OUTPUT_LED, pwmVal);
+                outputLedPwm = pwmVal;
+                outputLedState = (pwmVal > 0);
+                Serial.print("RSP:SET:OK:led=");
+                Serial.println(pwmVal);
+                return;
+            }
+        }
+        Serial.print("RSP:SET:ERROR:invalid_value:");
+        Serial.println(value);
+        return;
+    }
+
+    // Handle different outputs
+    if (outLower == "led") {
+        outputLedState = stateOn;
+        digitalWrite(OUTPUT_LED, stateOn ? HIGH : LOW);
+        Serial.print("RSP:SET:OK:led=");
+        Serial.println(stateOn ? "on" : "off");
+    }
+    else if (outLower == "led_r" || outLower == "ledr") {
+        outputLedRState = stateOn;
+        digitalWrite(OUTPUT_LED_R, stateOn ? LOW : HIGH);  // Active LOW
+        Serial.print("RSP:SET:OK:led_r=");
+        Serial.println(stateOn ? "on" : "off");
+    }
+    else if (outLower == "led_g" || outLower == "ledg") {
+        outputLedGState = stateOn;
+        digitalWrite(OUTPUT_LED_G, stateOn ? LOW : HIGH);  // Active LOW
+        Serial.print("RSP:SET:OK:led_g=");
+        Serial.println(stateOn ? "on" : "off");
+    }
+    else if (outLower == "led_b" || outLower == "ledb") {
+        outputLedBState = stateOn;
+        digitalWrite(OUTPUT_LED_B, stateOn ? LOW : HIGH);  // Active LOW
+        Serial.print("RSP:SET:OK:led_b=");
+        Serial.println(stateOn ? "on" : "off");
+    }
+    else {
+        Serial.print("RSP:SET:ERROR:unknown_output:");
+        Serial.println(output);
+    }
+}
+
+/**
+ * Handle CMD:GET:<output> - Get current output state
+ * Response: RSP:GET:OK:<output>=<state> or RSP:GET:ERROR:<message>
+ */
+void handleCmdGet(const char* output) {
+    String outLower = String(output);
+    outLower.toLowerCase();
+
+    if (outLower == "led") {
+        Serial.print("RSP:GET:OK:led=");
+        Serial.println(outputLedState ? "on" : "off");
+    }
+    else if (outLower == "led_r" || outLower == "ledr") {
+        Serial.print("RSP:GET:OK:led_r=");
+        Serial.println(outputLedRState ? "on" : "off");
+    }
+    else if (outLower == "led_g" || outLower == "ledg") {
+        Serial.print("RSP:GET:OK:led_g=");
+        Serial.println(outputLedGState ? "on" : "off");
+    }
+    else if (outLower == "led_b" || outLower == "ledb") {
+        Serial.print("RSP:GET:OK:led_b=");
+        Serial.println(outputLedBState ? "on" : "off");
+    }
+    else {
+        Serial.print("RSP:GET:ERROR:unknown_output:");
+        Serial.println(output);
+    }
+}
+
 /**
  * Parse and handle CMD: protocol commands
  * Format: CMD:<action>:<args...>
@@ -999,6 +1150,24 @@ bool parseCmdProtocol(const char* command) {
             handleCmdSchedule(parts[1], parts[2]);
         } else {
             Serial.println("RSP:SCHEDULE:ERROR:missing_sensor_or_interval");
+        }
+    }
+    // === Output Control Commands ===
+    else if (strcasecmp(parts[0], "LIST_OUTPUTS") == 0) {
+        handleCmdListOutputs();
+    }
+    else if (strcasecmp(parts[0], "SET") == 0) {
+        if (partCount >= 3) {
+            handleCmdSet(parts[1], parts[2]);
+        } else {
+            Serial.println("RSP:SET:ERROR:missing_output_or_value");
+        }
+    }
+    else if (strcasecmp(parts[0], "GET") == 0) {
+        if (partCount >= 2) {
+            handleCmdGet(parts[1]);
+        } else {
+            Serial.println("RSP:GET:ERROR:missing_output");
         }
     }
     else {
@@ -1123,6 +1292,14 @@ void setup() {
     pinMode(LED_BUILTIN, OUTPUT);
     digitalWrite(LED_BUILTIN, LOW);
 
+    // Initialize RGB LEDs for output control (active LOW on Nano 33 BLE)
+    pinMode(LEDR, OUTPUT);
+    pinMode(LEDG, OUTPUT);
+    pinMode(LEDB, OUTPUT);
+    digitalWrite(LEDR, HIGH);  // OFF (active LOW)
+    digitalWrite(LEDG, HIGH);  // OFF
+    digitalWrite(LEDB, HIGH);  // OFF
+
     // Initialize serial communication
     Serial.begin(115200);
 
@@ -1197,7 +1374,14 @@ void setup() {
     Serial.println();
     Serial.println("Setup complete. Waiting for BLE connection...");
     Serial.println("Serial commands: READ, DISCOVER, STATUS, REINIT");
-    Serial.println("CMD protocol: CMD:READ:<sensor>, CMD:CONFIG:<param>:<value>, CMD:STATUS, CMD:SCHEDULE:<sensor>:<ms>");
+    Serial.println("CMD protocol:");
+    Serial.println("  CMD:READ:<sensor>           - Read sensor value");
+    Serial.println("  CMD:STATUS                  - Get device status");
+    Serial.println("  CMD:CONFIG:<param>:<value>  - Set configuration");
+    Serial.println("  CMD:SCHEDULE:<sensor>:<ms>  - Schedule periodic reads");
+    Serial.println("  CMD:LIST_OUTPUTS            - List controllable outputs");
+    Serial.println("  CMD:SET:<output>:<on|off>   - Control an output");
+    Serial.println("  CMD:GET:<output>            - Get output state");
     Serial.println();
 
     // Indicate ready status

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import html
 import json
 import os
 import random
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 from aiogram import F, Router
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, FSInputFile, Message
 
@@ -134,6 +135,11 @@ def strip_markdown(text: str) -> str:
     """
     import re
 
+    # Remove Markdown images entirely: ![alt](url)
+    text = re.sub(r'!\[([^\]]*?)\]\(([^)]+?)\)', '', text)
+    # Convert Markdown links to just their text: [text](url) -> text
+    text = re.sub(r'\[([^\]]+?)\]\(([^)]+?)\)', r'\1', text)
+
     # Remove **bold** -> bold
     text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
     # Remove *italic* -> italic (but not bullet points)
@@ -144,6 +150,104 @@ def strip_markdown(text: str) -> str:
     text = re.sub(r'```[\w]*\n?(.*?)```', r'\1', text, flags=re.DOTALL)
 
     return text
+
+
+async def _run_agent_and_reply(message: Message, user_id: int, query: str) -> None:
+    """Run the agent for a user query and send the reply (plus any tool images)."""
+    if _sensor_agent is None:
+        await answer_plain(message, "still initializing, try again in a sec")
+        return
+
+    # Track which status messages we've sent to avoid duplicates
+    sent_statuses: set[str] = set()
+    # Track if we've sent an initial "thinking" message
+    sent_initial_status = False
+    # Timer task for delayed "thinking" message
+    thinking_task: asyncio.Task | None = None
+
+    async def send_thinking_after_delay(delay: float = 2.5) -> None:
+        """Send a 'thinking' message if operation takes too long."""
+        nonlocal sent_initial_status
+        await asyncio.sleep(delay)
+        if not sent_initial_status:
+            sent_initial_status = True
+            thinking_msgs = ["thinking...", "working on it...", "one sec...", "hmm let me see..."]
+            try:
+                await answer_plain(message, random.choice(thinking_msgs))
+            except Exception as e:
+                logger.warning(f"Failed to send thinking status: {e}")
+
+    async def send_tool_status(tool_name: str, status_msg: str) -> None:
+        """Send status message to user when a tool is called."""
+        nonlocal sent_initial_status, thinking_task
+        # Cancel the thinking timer since we now have a real tool status
+        if thinking_task and not thinking_task.done():
+            thinking_task.cancel()
+        sent_initial_status = True  # Tool status counts as initial status
+
+        # Send status for any tool that has a status message, not just a subset
+        if tool_name not in sent_statuses:
+            sent_statuses.add(tool_name)
+            try:
+                await answer_plain(message, status_msg)
+            except Exception as e:
+                logger.warning(f"Failed to send status: {e}")
+
+    # Set the callback on the agent for this request
+    original_callback = _sensor_agent.on_tool_call
+    _sensor_agent.on_tool_call = send_tool_status
+
+    try:
+        # Set current user context for tools (like remember)
+        current_user_id.set(user_id)
+
+        # Start the delayed "thinking" message timer
+        thinking_task = asyncio.create_task(send_thinking_after_delay(2.5))
+
+        # Build message with user's remembered notes if any
+        user_notes = get_user_notes(user_id)
+        final_query = query
+        if user_notes:
+            notes_context = "remembered about this user: " + "; ".join(user_notes)
+            final_query = f"[{notes_context}]\n\n{query}"
+
+        agent_response = await _sensor_agent.run(final_query)
+        response = agent_response.content
+
+        # Keep lightweight image/tool diagnostics (useful when tools generate images)
+        await logger.ainfo(
+            "Agent response received",
+            user_id=user_id,
+            iterations=getattr(agent_response, "iterations", None),
+            num_tool_calls=len(getattr(agent_response, "tool_calls_made", []) or []),
+            num_images=len(getattr(agent_response, "images", []) or []),
+            tool_names=[tc.get("name") for tc in (getattr(agent_response, "tool_calls_made", []) or []) if isinstance(tc, dict)],
+        )
+
+        # Add assistant response to context
+        add_to_conversation(user_id, "assistant", response)
+
+        # Check tool results for images and send them
+        await send_images_from_tool_results(message, agent_response.tool_calls_made)
+
+        clean_response = strip_markdown(response)
+        await send_long_message(message, clean_response)
+
+        await logger.ainfo(
+            "Sent response",
+            user_id=user_id,
+            response_length=len(response),
+        )
+
+    finally:
+        # Cancel the thinking timer if still pending
+        if thinking_task and not thinking_task.done():
+            thinking_task.cancel()
+            try:
+                await thinking_task
+            except asyncio.CancelledError:
+                pass
+        _sensor_agent.on_tool_call = original_callback
 
 
 async def maintain_typing_indicator(
@@ -180,6 +284,11 @@ async def maintain_typing_indicator(
         await logger.adebug("Typing indicator error", error=str(e))
 
 
+async def answer_plain(message: Message, text: str) -> None:
+    """Send a message without Telegram HTML/Markdown entity parsing."""
+    await message.answer(html.escape(text), parse_mode=ParseMode.HTML)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     """Handle /start command - welcome message."""
@@ -192,7 +301,7 @@ ask me stuff like:
 
 /help for more, or just ask away""".strip()
 
-    await message.answer(welcome_text)
+    await answer_plain(message, welcome_text)
     await logger.ainfo(
         "User started bot",
         user_id=message.from_user.id if message.from_user else None,
@@ -216,21 +325,45 @@ just ask me things:
 
 i remember context so follow-up questions work""".strip()
 
-    await message.answer(help_text)
+    await answer_plain(message, help_text)
+
+
+def _is_mock_mode() -> bool:
+    """Check if the sensor manager is running in mock mode (no real hardware)."""
+    if _sensor_manager is None:
+        return True
+    # Check if the underlying client is a MockHardwareClient
+    client = getattr(_sensor_manager, '_client', None)
+    if client is None:
+        return True
+    return type(client).__name__ == 'MockHardwareClient'
+
+
+def _get_hardware_status_message() -> str:
+    """Get a user-friendly message about hardware status when not connected."""
+    return """no hardware connected
+
+i can't read real sensor data right now. things to check:
+- is your arduino/sensor board plugged in?
+- is the correct serial port configured?
+- is another app (like serial monitor) using the port?
+
+you can still ask me general questions, fetch weather/air quality data, or run code!"""
 
 
 @router.message(Command("status"))
 async def cmd_status(message: Message) -> None:
     """Handle /status command - show sensor connection status."""
     if _sensor_manager is None:
-        await message.answer("sensor manager not initialized")
+        await answer_plain(message, "sensor manager not initialized")
         return
 
     try:
         # Get connection status from sensor manager
         status = await _sensor_manager.get_status()
+        is_mock = _is_mock_mode()
 
-        if status.get("connected", False):
+        if status.get("connected", False) and not is_mock:
             connection_info = status.get("connection_info", "Unknown")
             last_update = status.get("last_update", "N/A")
             active_sensors = status.get("active_sensors", 0)
@@ -241,31 +374,38 @@ async def cmd_status(message: Message) -> None:
 {connection_info}
 last update: {last_update}
 {active_sensors} sensors active, polling every {polling}s"""
+        elif is_mock:
+            status_text = _get_hardware_status_message()
         else:
             status_text = """disconnected
 
 no sensors found - check your hardware connections"""
 
-        await message.answer(status_text.strip())
+        await answer_plain(message, status_text.strip())
 
     except Exception as e:
         await logger.aerror("Error getting sensor status", error=str(e))
-        await message.answer(f"error checking status: {str(e)}")
+        await answer_plain(message, f"error checking status: {str(e)}")
 
 
 @router.message(Command("sensors"))
 async def cmd_sensors(message: Message) -> None:
     """Handle /sensors command - list available sensors."""
     if _sensor_manager is None:
-        await message.answer("sensor manager not initialized")
+        await answer_plain(message, "sensor manager not initialized")
         return
 
     try:
+        # Check if we're in mock mode first
+        if _is_mock_mode():
+            await answer_plain(message, _get_hardware_status_message())
+            return
+
         # Get list of sensors from manager
         sensors = await _sensor_manager.list_sensors()
 
         if not sensors:
-            await message.answer("no sensors found - check your hardware")
+            await answer_plain(message, "no sensors found - check your hardware")
             return
 
         # Build sensor list
@@ -283,11 +423,11 @@ async def cmd_sensors(message: Message) -> None:
             sensor_lines.append(f"{name} ({sensor_type}): {value_str} [{status}]")
 
         sensor_text = "sensors:\n" + "\n".join(sensor_lines)
-        await message.answer(sensor_text)
+        await answer_plain(message, sensor_text)
 
     except Exception as e:
         await logger.aerror("Error listing sensors", error=str(e))
-        await message.answer(f"error listing sensors: {str(e)}")
+        await answer_plain(message, f"error listing sensors: {str(e)}")
 
 
 @router.message(Command("reset"))
@@ -295,9 +435,9 @@ async def cmd_reset(message: Message) -> None:
     """Handle /reset command - clear conversation history."""
     if message.from_user:
         clear_conversation(message.from_user.id)
-        await message.answer("cleared! fresh start")
+        await answer_plain(message, "cleared! fresh start")
     else:
-        await message.answer("couldn't identify user")
+        await answer_plain(message, "couldn't identify user")
 
 
 @router.message(F.text)
@@ -315,7 +455,7 @@ async def handle_text_message(message: Message) -> None:
         return
 
     if _sensor_agent is None:
-        await message.answer("still initializing, try again in a sec")
+        await answer_plain(message, "still initializing, try again in a sec")
         return
 
     user_id = message.from_user.id
@@ -339,86 +479,12 @@ async def handle_text_message(message: Message) -> None:
             maintain_typing_indicator(message, stop_typing)
         )
 
-        # Track which status messages we've sent to avoid duplicates
-        sent_statuses: set[str] = set()
-
-        async def send_tool_status(tool_name: str, status_msg: str) -> None:
-            """Send status message to user when a tool is called."""
-            # Only send status for certain tools, and only once per tool type
-            interesting_tools = {
-                "fetch_url", "run_code", "discover_apis", "get_iot_apis",
-                "fetch_weather", "fetch_air_quality", "read_sensors",
-            }
-            if tool_name in interesting_tools and tool_name not in sent_statuses:
-                sent_statuses.add(tool_name)
-                try:
-                    await message.answer(status_msg)
-                except Exception as e:
-                    logger.warning(f"Failed to send status: {e}")
-
-        # Set the callback on the agent for this request
-        original_callback = _sensor_agent.on_tool_call
-        _sensor_agent.on_tool_call = send_tool_status
-
         try:
-            # Set current user context for tools (like remember)
-            current_user_id.set(user_id)
-
-            # Get conversation history for context (exclude current message)
-            conversation_history = get_conversation(user_id)[:-1]
-
-            # Build message with user's remembered notes if any
-            user_notes = get_user_notes(user_id)
-            query = message.text
-            if user_notes:
-                notes_context = "remembered about this user: " + "; ".join(user_notes)
-                query = f"[{notes_context}]\n\n{message.text}"
-
-            # Call the sensor agent
-            agent_response = await _sensor_agent.run(query)
-            response = agent_response.content
-
-            # DEBUG: Log agent response details for image tracing
-            await logger.ainfo(
-                "[IMAGE DEBUG] Agent response received",
-                user_id=user_id,
-                iterations=agent_response.iterations,
-                num_tool_calls=len(agent_response.tool_calls_made),
-                num_images_in_response=len(agent_response.images),
-                tool_names=[tc.get('name') for tc in agent_response.tool_calls_made],
-            )
-
-            # Log detailed info about each tool call result
-            for i, tc in enumerate(agent_response.tool_calls_made):
-                result = tc.get('result', {})
-                images_in_result = result.get('images', []) if isinstance(result, dict) else []
-                await logger.ainfo(
-                    f"[IMAGE DEBUG] Tool call {i}",
-                    tool_name=tc.get('name'),
-                    result_type=type(result).__name__,
-                    has_images='images' in result if isinstance(result, dict) else False,
-                    num_images=len(images_in_result) if isinstance(images_in_result, list) else 0,
-                )
-
-            # Add assistant response to context
-            add_to_conversation(user_id, "assistant", response)
-
-            # Check tool results for images and send them
-            await send_images_from_tool_results(message, agent_response.tool_calls_made)
-
-            # Strip markdown formatting and send response
-            clean_response = strip_markdown(response)
-            await send_long_message(message, clean_response)
-
-            await logger.ainfo(
-                "Sent response",
-                user_id=user_id,
-                response_length=len(response),
-            )
+            await _run_agent_and_reply(message, user_id, message.text)
 
         except asyncio.CancelledError:
             await logger.awarning("Message processing cancelled", user_id=user_id)
-            await message.answer("request cancelled, try again")
+            await answer_plain(message, "request cancelled, try again")
 
         except Exception as e:
             await logger.aerror(
@@ -427,13 +493,64 @@ async def handle_text_message(message: Message) -> None:
                 error=str(e),
                 exc_info=True,
             )
-            await message.answer(f"oops something went wrong: {str(e)}")
+            await answer_plain(message, f"oops something went wrong: {str(e)}")
 
         finally:
-            # Restore original callback
-            _sensor_agent.on_tool_call = original_callback
-
             # Stop typing indicator
+            stop_typing.set()
+            typing_task.cancel()
+            try:
+                await typing_task
+            except asyncio.CancelledError:
+                pass
+
+
+@router.message(F.photo)
+async def handle_photo_message(message: Message) -> None:
+    """Handle photo messages (often sent with a captioned question)."""
+    if not message.from_user:
+        return
+
+    if _sensor_agent is None:
+        await answer_plain(message, "still initializing, try again in a sec")
+        return
+
+    user_id = message.from_user.id
+    caption = (message.caption or "").strip()
+
+    async with _user_locks[user_id]:
+        await logger.ainfo(
+            "Received photo",
+            user_id=user_id,
+            has_caption=bool(caption),
+            caption_preview=caption[:100] if caption else None,
+        )
+
+        # Add to context as a user message; the agent can't see images, but keeps the question.
+        add_to_conversation(user_id, "user", caption or "[sent a photo]")
+
+        if not caption:
+            await answer_plain(message, "got it — what do you want me to look for in this photo?")
+            return
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(maintain_typing_indicator(message, stop_typing))
+
+        try:
+            query = f"[user attached a photo]\n\n{caption}"
+            await _run_agent_and_reply(message, user_id, query)
+        except asyncio.CancelledError:
+            await logger.awarning("Photo processing cancelled", user_id=user_id)
+            await answer_plain(message, "request cancelled, try again")
+        except Exception as e:
+            await logger.aerror(
+                "Error processing photo message",
+                user_id=user_id,
+                error=str(e),
+                exc_info=True,
+            )
+            await answer_plain(message, f"oops something went wrong: {str(e)}")
+        finally:
             stop_typing.set()
             typing_task.cancel()
             try:
@@ -622,7 +739,7 @@ async def send_images_from_tool_results(
                         f"{'s' if html_count > 1 else ''} - "
                         "HTML format, saved locally)"
                     )
-                    await message.answer(html_msg)
+                    await answer_plain(message, html_msg)
 
         except Exception as e:
             await logger.aerror(
@@ -786,14 +903,39 @@ async def send_long_message(
         chunk_size: Target size for each chunk (~100 chars)
         simulate_typing: Whether to show typing indicator between messages
     """
+    if not text or not text.strip():
+        return
+
     # Split into conversational chunks
     chunks = split_into_chat_chunks(text, target_length=chunk_size)
 
     if not chunks:
         return
 
+    # If output would spam the chat, attach it as a file instead.
+    # (Common when the model tries to dump raw arrays / JSON.)
+    max_chunks = 12
+    max_lines = 80
+    if len(chunks) > max_chunks or text.count("\n") + 1 > max_lines:
+        preview_lines = text.splitlines()[:20]
+        preview = "\n".join(preview_lines).strip()
+        if len(preview_lines) < (text.count("\n") + 1):
+            preview = f"{preview}\n\n…(truncated; sent full output as a file)"
+
+        await answer_plain(message, preview)
+
+        try:
+            payload = text.encode("utf-8", errors="replace")
+            doc = BufferedInputFile(payload, filename="airchan_output.txt")
+            await message.answer_document(doc)
+        except Exception as e:
+            # Fall back to just the preview if document upload fails
+            await logger.awarning("Failed to send output as document", error=str(e))
+
+        return
+
     # Send first chunk immediately
-    await message.answer(chunks[0])
+    await answer_plain(message, chunks[0])
 
     # Send remaining chunks with typing simulation
     for chunk in chunks[1:]:
@@ -806,4 +948,4 @@ async def send_long_message(
             # Random delay between 0.3-0.5 seconds to feel natural
             await asyncio.sleep(random.uniform(0.3, 0.5))
 
-        await message.answer(chunk)
+        await answer_plain(message, chunk)

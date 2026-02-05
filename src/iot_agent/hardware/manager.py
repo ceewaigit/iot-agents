@@ -85,14 +85,17 @@ class SensorOrchestrator:
     """
     High-level sensor orchestrator that handles hardware communication and data storage.
 
-    This class coordinates between hardware clients and data storage, automatically
-    selecting the appropriate client based on settings and falling back to mock
-    mode when hardware is unavailable.
+    This class coordinates between hardware clients and data storage, selecting
+    the appropriate client based on settings.
 
     Supports multiple hardware backends:
     - BLE (Bluetooth Low Energy)
     - Serial (USB/UART)
-    - Mock (for testing)
+    - Mock (for testing, only when USE_MOCK=true is explicitly set)
+
+    When hardware fails to connect and USE_MOCK is not enabled, the orchestrator
+    will remain in a disconnected state (is_connected returns False, read_sensors
+    raises ConnectionError).
 
     Note: For lower-level sensor access with probing and caching capabilities,
     see the SensorManager class in sensors.py.
@@ -122,6 +125,11 @@ class SensorOrchestrator:
         self._polling_task: asyncio.Task | None = None
         self._polling_interval = 60.0  # seconds
         self._discovered_sensors: dict[str, bool] = {}
+
+    @property
+    def is_connected(self) -> bool:
+        """Check if hardware is connected."""
+        return self._connected
 
     async def connect(self) -> bool:
         """
@@ -176,31 +184,33 @@ class SensorOrchestrator:
                 self._start_polling()
             else:
                 await logger.awarning(
-                    "Failed to connect to hardware, falling back to mock",
+                    "Failed to connect to hardware - no hardware available",
+                    hint="Set USE_MOCK=true to use simulated sensors",
                 )
-                self._client = MockHardwareClient()
-                self._connected = await self._client.connect()
+                self._client = None
+                self._connected = False
 
             return self._connected
 
         except ImportError as e:
-            await logger.awarning(
-                "Hardware client not available, using mock",
+            await logger.aerror(
+                "Hardware client not available - missing dependencies",
                 error=str(e),
+                hint="Set USE_MOCK=true to use simulated sensors",
             )
-            self._client = MockHardwareClient()
-            self._connected = await self._client.connect()
-            return self._connected
+            self._client = None
+            self._connected = False
+            return False
 
         except Exception as e:
             await logger.aerror(
-                "Error connecting to hardware",
+                "Error connecting to hardware - connection failed",
                 error=str(e),
+                hint="Set USE_MOCK=true to use simulated sensors",
             )
-            # Fall back to mock client
-            self._client = MockHardwareClient()
-            self._connected = await self._client.connect()
-            return self._connected
+            self._client = None
+            self._connected = False
+            return False
 
     async def disconnect(self) -> None:
         """Disconnect from the hardware device."""
@@ -349,13 +359,22 @@ class SensorOrchestrator:
 
         Returns:
             SensorData with current readings
+
+        Raises:
+            ConnectionError: If no hardware is connected. This happens when:
+                - Hardware failed to connect and USE_MOCK is not enabled
+                - disconnect() was called
+                - connect() was never called
         """
-        if not self._client:
-            raise ConnectionError("No hardware client configured")
+        if not self._client or not self._connected:
+            raise ConnectionError(
+                "No hardware connected. Check hardware connection or set USE_MOCK=true "
+                "for simulated sensors."
+            )
 
         data = await self._read_and_store()
         if data is None:
-            raise ConnectionError("Failed to read sensors")
+            raise ConnectionError("Failed to read sensors from hardware")
 
         return data
 

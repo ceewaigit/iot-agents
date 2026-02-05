@@ -222,11 +222,22 @@ async def main() -> None:
             timeseries_store=timeseries_store,
         )
         connected = await sensor_manager.connect()
-        if connected:
-            await logger.ainfo("Sensor manager connected successfully")
+
+        # Check if we got real hardware or mock fallback
+        client = getattr(sensor_manager, '_client', None)
+        is_mock = client is not None and type(client).__name__ == 'MockHardwareClient'
+
+        if connected and not is_mock:
+            await logger.ainfo("Sensor manager connected successfully to real hardware")
+        elif is_mock:
+            await logger.awarning(
+                "No hardware connected - running without sensor hardware. "
+                "Sensor-related queries will return an error. "
+                "Other features (weather, air quality, code execution) still work."
+            )
         else:
             await logger.awarning(
-                "Sensor manager failed to connect - running in mock mode"
+                "Sensor manager failed to connect - running in degraded mode"
             )
 
         # 3. Create ToolRegistry with sensor tools
@@ -255,17 +266,19 @@ async def main() -> None:
             openai_api_key=settings.openai_api_key.get_secret_value() if settings.openai_api_key else None,
             anthropic_api_key=settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None,
             cerebras_api_key=settings.cerebras_api_key.get_secret_value() if settings.cerebras_api_key else None,
+            gemini_api_key=settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else None,
             ollama_base_url=settings.ollama_base_url,
         )
         llm_client = LLMClient(config=llm_config)
 
-        # 5. Create SensorAgent
+        # 5. Create SensorAgent (context guard disabled - Cerebras handles context natively)
         await logger.ainfo("Creating SensorAgent")
         from iot_agent.llm.agent import SensorAgent
 
         sensor_agent = SensorAgent(
             llm_client=llm_client,
             tool_registry=tool_registry,
+            context_guard=None,
         )
 
         # 6. Create and run Telegram bot

@@ -7,6 +7,12 @@ from .dashboard import (
     APPLE_COLORS,
     SENSOR_CONFIG,
 )
+from .renderer import (
+    create_visual,
+    render_visualization,
+    render_visualization_base64,
+    APPLE_COLORS as RENDERER_COLORS,
+)
 
 __all__ = [
     "D3VisualizationGenerator",
@@ -16,4 +22,9 @@ __all__ = [
     "create_environment_dashboard",
     "APPLE_COLORS",
     "SENSOR_CONFIG",
+    # New renderer exports
+    "create_visual",
+    "render_visualization",
+    "render_visualization_base64",
+    "RENDERER_COLORS",
 ]

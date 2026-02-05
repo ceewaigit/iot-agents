@@ -1100,6 +1100,45 @@ async def run_python_code(code: str, output_format: str = "html") -> dict[str, A
 
 # Global storage instance (injected from main.py)
 _time_series_store = None
+_time_series_store_init_lock = asyncio.Lock()
+
+
+async def _ensure_time_series_store():
+    """Lazily initialize a TimeSeriesStore when running standalone.
+
+    When the MCP server is run with `python -m iot_agent.mcp_server`, nothing
+    injects the global `_time_series_store`. To make `query_sensor_history`
+    and visualization tools work out-of-the-box, we create a store using:
+
+    - IOT_AGENT_DATA_DIR (default: ./data)
+    - IOT_AGENT_MAX_READINGS_IN_MEMORY (default: 1000)
+    - IOT_AGENT_MAX_HOURS_RETENTION (default: 24)
+    """
+    global _time_series_store
+    if _time_series_store is not None:
+        return _time_series_store
+
+    async with _time_series_store_init_lock:
+        if _time_series_store is not None:
+            return _time_series_store
+
+        try:
+            from iot_agent.storage.timeseries import TimeSeriesStore
+
+            data_dir = Path(os.environ.get("IOT_AGENT_DATA_DIR", "./data")).expanduser()
+            max_readings = int(os.environ.get("IOT_AGENT_MAX_READINGS_IN_MEMORY", "1000"))
+            max_hours = float(os.environ.get("IOT_AGENT_MAX_HOURS_RETENTION", "24"))
+
+            store = TimeSeriesStore(
+                data_dir=data_dir,
+                max_readings=max_readings,
+                max_hours=max_hours,
+            )
+            await store.load_from_disk()
+            _time_series_store = store
+            return _time_series_store
+        except Exception:
+            return None
 
 
 def set_time_series_store(store) -> None:
@@ -1237,14 +1276,15 @@ async def query_sensor_history(
         - stats: {min, max, avg, count} if include_stats
         - trend: {direction, change_percent, stability} if include_trend
     """
-    if _time_series_store is None:
+    store = _time_series_store or await _ensure_time_series_store()
+    if store is None:
         return {
             "error": "Time series storage not initialized",
-            "hint": "Storage is initialized when running the full application",
+            "hint": "Set a TimeSeriesStore via set_time_series_store(...) or set IOT_AGENT_DATA_DIR to a folder with persisted readings.",
         }
 
     try:
-        readings = await _time_series_store.get_by_sensor(sensor_type, hours)
+        readings = await store.get_by_sensor(sensor_type, hours)
 
         if not readings:
             return {
@@ -1268,7 +1308,7 @@ async def query_sensor_history(
         }
 
         if include_stats:
-            stats = await _time_series_store.get_stats(sensor_type, hours)
+            stats = await store.get_stats(sensor_type, hours)
             response["stats"] = {
                 "min": stats.min_value,
                 "max": stats.max_value,
@@ -1277,7 +1317,7 @@ async def query_sensor_history(
             }
 
         if include_trend:
-            trend = await _time_series_store.get_trend(sensor_type, hours)
+            trend = await store.get_trend(sensor_type, hours)
             response["trend"] = {
                 "direction": trend.direction,
                 "change_percent": round(trend.change_percent, 2) if trend.change_percent else None,
@@ -1288,6 +1328,51 @@ async def query_sensor_history(
 
     except Exception as e:
         return {"error": str(e), "sensor_type": sensor_type, "hours": hours}
+
+
+@mcp.tool()
+async def create_visual(
+    components: list[dict[str, Any]],
+    layout: str = "grid",
+    title: str | None = None,
+    subtitle: str | None = None,
+    theme: str = "dark",
+) -> dict[str, Any]:
+    """Create an Apple Watch-style visualization image (PNG base64).
+
+    Returns images in an MCP-friendly format:
+      - images: [{format: "png", data: "<base64>"}]
+    """
+    try:
+        from iot_agent.visualization.renderer import create_visual as _render_visual
+
+        result = await _render_visual(
+            components=components,
+            layout=layout,
+            title=title,
+            subtitle=subtitle,
+            theme=theme,
+        )
+
+        if not result.get("success"):
+            return result
+
+        image_b64 = result.get("image")
+        if not image_b64:
+            return {"success": False, "error": "Renderer returned no image"}
+
+        return {
+            "success": True,
+            "format": "png",
+            "components_rendered": result.get("components_rendered", len(components)),
+            "images": [{"format": "png", "data": image_b64}],
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+        }
 
 
 @mcp.tool()

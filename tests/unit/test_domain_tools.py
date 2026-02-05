@@ -193,16 +193,19 @@ class TestPlaceholderHandlers:
     """Tests for placeholder handler functions."""
 
     @pytest.mark.asyncio
-    async def test_placeholder_check_conditions_for_returns_expected_keys(self):
-        """Test 11: placeholder_check_conditions_for returns dict with 'purpose', 'readings', 'assessments', 'overall_status'."""
+    async def test_placeholder_check_conditions_for_returns_error_when_no_hardware(self):
+        """Test 11: placeholder_check_conditions_for returns error state when hardware not connected."""
         result = await placeholder_check_conditions_for("cheese_storage")
 
         assert isinstance(result, dict), "Result should be a dict"
+        assert "error" in result, "Result should have 'error' key when hardware not connected"
+        assert result["error"] == "Hardware not connected"
         assert "purpose" in result, "Result missing 'purpose' key"
-        assert "assessments" in result, "Result missing 'assessments' key"
-        assert "overall_status" in result, "Result missing 'overall_status' key"
-        # Note: actual implementation uses 'assessments' which contains readings
-        # The 'readings' key maps to the assessments which include reading values
+        assert result.get("status") == "disconnected"
+        # Should have hardware advice for connecting
+        assert "hardware_advice" in result or "hint" in result, (
+            "Result should have hardware_advice or hint for connecting"
+        )
 
     @pytest.mark.asyncio
     async def test_placeholder_check_conditions_for_unknown_purpose_returns_error(self):

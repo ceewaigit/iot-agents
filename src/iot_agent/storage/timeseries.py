@@ -134,6 +134,11 @@ class TimeSeriesStore:
             if self._initialized:
                 return
 
+            if self._in_memory_only:
+                self._initialized = True
+                logger.info("TimeSeriesStore initialized (in-memory only)")
+                return
+
             # Ensure data directory exists
             self._config.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -148,6 +153,9 @@ class TimeSeriesStore:
 
     async def _load_recent_data(self) -> None:
         """Load recent data from JSON files into the buffer."""
+        if self._in_memory_only:
+            return
+
         data_dir = self._config.data_dir
 
         if not data_dir.exists():
@@ -156,6 +164,20 @@ class TimeSeriesStore:
         # Find all data files (both .json and .json.gz)
         json_files = sorted(data_dir.glob("sensor_data_*.json"))
         gz_files = sorted(data_dir.glob("sensor_data_*.json.gz"))
+        legacy_jsonl_files = sorted(data_dir.glob("readings_*.jsonl"))
+
+        sensor_data_dates: set[str] = set()
+        for filepath in json_files + gz_files:
+            # sensor_data_YYYY-MM-DD(.json|.json.gz)
+            name = filepath.name
+            if name.startswith("sensor_data_"):
+                # Strip prefix and suffixes
+                date_part = name[len("sensor_data_"):]
+                if date_part.endswith(".json.gz"):
+                    date_part = date_part[:-len(".json.gz")]
+                elif date_part.endswith(".json"):
+                    date_part = date_part[:-len(".json")]
+                sensor_data_dates.add(date_part)
 
         # Load from most recent files first, up to max_hours
         cutoff_time = datetime.now(timezone.utc) - timedelta(hours=self._config.max_hours)
@@ -183,6 +205,38 @@ class TimeSeriesStore:
                         if reading.timestamp >= cutoff_time:
                             self._buffer.append(reading)
                             readings_loaded += 1
+                except Exception as e:
+                    logger.warning(f"Failed to load {filepath}: {e}")
+
+        # Load from legacy JSONL files (readings_YYYYMMDD.jsonl) if needed.
+        # These files may exist in older versions/tests. Avoid double-loading
+        # dates that already have sensor_data_YYYY-MM-DD persisted files.
+        if legacy_jsonl_files and readings_loaded < self._config.max_buffer_size:
+            for filepath in reversed(legacy_jsonl_files):
+                try:
+                    date_str = filepath.stem.replace("readings_", "")  # YYYYMMDD
+                    if len(date_str) == 8 and date_str.isdigit():
+                        iso_date = f"{date_str[0:4]}-{date_str[4:6]}-{date_str[6:8]}"
+                        if iso_date in sensor_data_dates:
+                            continue
+
+                    async with aiofiles.open(filepath, "r", encoding="utf-8") as f:
+                        async for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                data = json.loads(line)
+                                reading = SensorReading.from_dict(data)
+                            except Exception:
+                                continue
+
+                            reading.timestamp = self._to_utc(reading.timestamp)
+                            if reading.timestamp >= cutoff_time:
+                                self._buffer.append(reading)
+                                readings_loaded += 1
+                                if readings_loaded >= self._config.max_buffer_size:
+                                    break
                 except Exception as e:
                     logger.warning(f"Failed to load {filepath}: {e}")
 
